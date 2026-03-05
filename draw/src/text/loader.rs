@@ -193,30 +193,26 @@ impl Loader {
         &self.system_fallbacks
     }
 
-    pub fn get_or_load_font_family(&mut self, id: FontFamilyId) -> &Rc<FontFamily> {
+    pub fn get_or_load_font_family(&mut self, id: FontFamilyId) -> Option<&Rc<FontFamily>> {
         if !self.font_family_cache.contains_key(&id) {
-            let font_family = self.load_font_family(id);
+            let font_family = self.load_font_family(id)?;
             self.font_family_cache.insert(id, Rc::new(font_family));
         }
-        self.font_family_cache.get(&id).unwrap()
+        self.font_family_cache.get(&id)
     }
 
-    pub fn get_or_load_font_family_rc(&mut self, id: FontFamilyId) -> Rc<FontFamily> {
-        self.get_or_load_font_family(id).clone()
+    pub fn get_or_load_font_family_rc(&mut self, id: FontFamilyId) -> Option<Rc<FontFamily>> {
+        self.get_or_load_font_family(id).cloned()
     }
 
-    fn load_font_family(&mut self, id: FontFamilyId) -> FontFamily {
-        let definition = self
-            .font_family_definitions
-            .get(&id)
-            .cloned()
-            .unwrap_or_else(|| panic!("font family {:?} is not defined", id));
+    fn load_font_family(&mut self, id: FontFamilyId) -> Option<FontFamily> {
+        let definition = self.font_family_definitions.get(&id).cloned()?;
         // Until its first face arrives a family draws nothing, not the OS faces' stand-ins.
         let waits_for_a_face = definition.font_ids.is_empty() && definition.is_loading();
         let mut fonts: Vec<Rc<Font>> = definition
             .font_ids
             .into_iter()
-            .map(|font_id| self.get_or_load_font(font_id).clone())
+            .filter_map(|font_id| self.get_or_load_font(font_id).cloned())
             .collect();
         let bundled = definition.after_system_fallbacks.min(fonts.len());
         // Its own first face, not a bundled one it holds alone.
@@ -231,28 +227,38 @@ impl Loader {
                 .filter(|font_id| !fonts.iter().any(|font| font.id() == *font_id))
                 .collect();
             let at = fonts.len() - bundled;
-            let system: Vec<Rc<Font>> = system.into_iter().map(|font_id| self.get_or_load_font(font_id).clone()).collect();
+            let system: Vec<Rc<Font>> = system
+                .into_iter()
+                .filter_map(|font_id| self.get_or_load_font(font_id).cloned())
+                .collect();
             fonts.splice(at..at, system);
         }
-        FontFamily::new(id, self.shaper.clone(), fonts.into(), definition.diagnostics, bundled, bold)
-    }
-
-    pub fn get_or_load_font(&mut self, id: FontId) -> &Rc<Font> {
-        if !self.font_cache.contains_key(&id) {
-            let font = self.load_font(id);
-            self.font_cache.insert(id, Rc::new(font));
+        if fonts.is_empty() {
+            return None;
         }
-        self.font_cache.get(&id).unwrap()
+        Some(FontFamily::new(
+            id,
+            self.shaper.clone(),
+            fonts.into(),
+            definition.diagnostics,
+            bundled,
+            bold,
+        ))
     }
 
-    fn load_font(&mut self, id: FontId) -> Font {
-        let definition = self
-            .font_definitions
-            .remove(&id)
-            .expect("font is not defined");
-        let face = FontFace::from_data_and_index(definition.data.clone(), definition.index)
-            .expect("failed to load font from definition");
-        self.font_with_face(id, face, definition)
+    pub fn get_or_load_font(&mut self, id: FontId) -> Option<&Rc<Font>> {
+        if !self.font_cache.contains_key(&id) {
+            if let Some(font) = self.load_font(id) {
+                self.font_cache.insert(id, Rc::new(font));
+            }
+        }
+        self.font_cache.get(&id)
+    }
+
+    fn load_font(&mut self, id: FontId) -> Option<Font> {
+        let definition = self.font_definitions.remove(&id)?;
+        let face = FontFace::from_data_and_index(definition.data.clone(), definition.index)?;
+        Some(self.font_with_face(id, face, definition))
     }
 
     /// Loads font `id`, defined and not loaded yet, from `face`: its definition's data and
