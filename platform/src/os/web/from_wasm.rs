@@ -267,7 +267,7 @@ pub struct FromWasmWebSocketSendString{
     pub data: String
 }
 */
-#[derive(Clone, PartialEq, Eq, FromWasm)]
+#[derive(Clone, PartialEq, Eq, Hash, FromWasm)]
 pub struct WTextureInput {
     pub ty: String,
     pub name: String,
