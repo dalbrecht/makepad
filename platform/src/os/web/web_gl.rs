@@ -1335,6 +1335,16 @@ impl Cx {
 
             if pipeline_id.is_none() {
                 let (vertex_es, pixel_es) = CxOsDrawShader::glsl_es_stages(&vertex, &pixel);
+                // Guard: if the Script VM failed to resolve a property during
+                // shader code generation, the GLSL will contain the literal
+                // "unknown" which causes a WebGL compilation failure. Skip
+                // these shaders entirely to avoid setting os_shader_id on a
+                // shader whose mapping is corrupt.
+                if vertex_es.contains("unknown") || pixel_es.contains("unknown") {
+                    crate::error!("Skipping shader {} with unresolved 'unknown' in GLSL (vertex len={}, pixel len={})",
+                        draw_shader_id, vertex_es.len(), pixel_es.len());
+                    continue;
+                }
                 let shader_id = self.draw_shaders.os_shaders.len();
                 self.os.from_wasm(FromWasmCompileWebGLShader {
                     shader_id,
