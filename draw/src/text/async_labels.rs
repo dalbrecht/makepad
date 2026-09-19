@@ -380,7 +380,9 @@ impl LabelCache {
         if pending_emoji {
             return None;
         }
-        let family = fonts.borrow_mut().get_or_load_font_family(key.family);
+        let Some(family) = fonts.borrow_mut().get_or_load_font_family(key.family) else {
+            return None;
+        };
         let current = Rc::downgrade(&family);
         let family = if self.families.get(&key.family).is_some_and(|sent| sent.ptr_eq(&current)) {
             None
