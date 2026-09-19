@@ -424,7 +424,9 @@ impl LabelCache {
         if pending_emoji {
             return;
         }
-        let family = fonts.borrow_mut().get_or_load_font_family(key.family);
+        let Some(family) = fonts.borrow_mut().get_or_load_font_family(key.family) else {
+            return;
+        };
         let pending_family = fonts.borrow().is_font_family_loading(key.family);
         if family.fonts().is_empty() && pending_family {
             return;
