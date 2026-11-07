@@ -461,7 +461,7 @@ impl SystemFallback {
         }
         let mut misses = std::mem::take(&mut weight.queued);
         let known: Vec<FontId> = layouter.loader.system_fallbacks().iter().map(|(id, _)| *id).collect();
-        let joined: Vec<_> = known.iter().map(|&id| layouter.loader.get_or_load_font(id).clone()).collect();
+        let joined: Vec<_> = known.iter().filter_map(|&id| layouter.loader.get_or_load_font(id).cloned()).collect();
         for (_, presentation, text) in &mut misses {
             let presentation = *presentation;
             let covered = |unit: &str| joined.iter().any(|font| font_draws(font, presentation, unit));
@@ -558,7 +558,7 @@ fn family_weight(layouter: &mut Layouter, family_id: FontFamilyId) -> Option<(Rc
     if !layouter.is_font_family_known(family_id) {
         return None;
     }
-    let family = layouter.get_or_load_font_family(family_id);
+    let family = layouter.get_or_load_font_family(family_id)?;
     let bold = family.is_bold();
     Some((family, bold))
 }
@@ -780,7 +780,7 @@ mod tests {
         let mut found = resolve(vec![(Script::Common, Presentation::Emoji, smile.to_string())], false, &[], |_, _| vec![noto_emoji()]);
         found.index_complete = true;
         fallback.take_answer(&mut layouter, false, found, misses_of(&[(Presentation::Emoji, smile)]));
-        let shaped = layouter.get_or_load_font_family(family).get_or_shape(smile.into());
+        let shaped = layouter.get_or_load_font_family(family).expect("test font family should load").get_or_shape(smile.into());
         assert!(!shaped.glyphs.is_empty() && shaped.glyphs.iter().all(|glyph| glyph.id != 0), "{:?}", shaped.glyphs);
 
         let (mut fallback, mut layouter, family) = faceless_fallback(TaskPool::closed());
