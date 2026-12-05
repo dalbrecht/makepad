@@ -56,7 +56,7 @@ pub fn choose_idct_func(options: &DecoderOptions) -> IDCTPtr {
             debug!("Using vector integer IDCT");
             return |a: &mut [i32; 64], b: &mut [i16], c: usize| {
                 // SAFETY: `options.use_avx2()` only returns true if avx2 is supported.
-                unsafe { avx2::idct_avx2(a, b, c) }
+                unsafe { avx2::idct_avx2(a,b,c) }
             };
         }
     }
@@ -67,7 +67,7 @@ pub fn choose_idct_func(options: &DecoderOptions) -> IDCTPtr {
             debug!("Using vector integer IDCT");
             return |a: &mut [i32; 64], b: &mut [i16], c: usize| {
                 // SAFETY: `options.use_neon()` only returns true if neon is supported.
-                unsafe { neon::idct_neon(a, b, c) }
+                unsafe { neon::idct_neon(a,b,c) }
             };
         }
     }
@@ -90,7 +90,7 @@ pub fn choose_idct_4x4_func(_options: &DecoderOptions) -> IDCTPtr {
             debug!("Using vector integer IDCT");
             return |a: &mut [i32; 64], b: &mut [i16], c: usize| {
                 // SAFETY: `options.use_avx2()` only returns true if avx2 is supported.
-                unsafe { avx2::idct_avx2_4x4(a, b, c) }
+                unsafe { avx2::idct_avx2_4x4(a,b,c) }
             };
         }
     }
@@ -108,6 +108,58 @@ pub fn choose_idct_1x1_func(_: &DecoderOptions) -> IDCTPtr {
 #[allow(dead_code)]
 mod tests {
     use super::*;
+
+    #[cfg(all(feature = "std", any(
+        all(feature = "x86", any(target_arch = "x86", target_arch = "x86_64")),
+        all(feature = "neon", target_arch = "aarch64")
+    )))]
+    #[test]
+    fn simd_color_store_checks_short_output() {
+        use crate::color_convert::choose_ycbcr_to_rgb_convert_func;
+        use makepad_zune_core::colorspace::ColorSpace;
+        use std::panic::{catch_unwind, AssertUnwindSafe};
+
+        let options = DecoderOptions::new_fast();
+        if !options.use_avx2() && !options.use_neon() {
+            return;
+        }
+        let samples = [128; 16];
+        for (space, len) in [(ColorSpace::RGB, 48), (ColorSpace::RGBA, 64)] {
+            let convert = choose_ycbcr_to_rgb_convert_func(space, &options).unwrap();
+            let mut out = [0; 65];
+            let mut offset = 0;
+            let result = catch_unwind(AssertUnwindSafe(|| {
+                convert(&samples, &samples, &samples, &mut out[..len - 1], &mut offset);
+            }));
+            assert!(result.is_err(), "{space:?} accepted a short buffer");
+            assert_eq!(out[len - 1], 0, "{space:?} overwrote the guard byte");
+            assert_eq!(offset, 0, "{space:?} advanced after a rejected store");
+            convert(&samples, &samples, &samples, &mut out[..len], &mut offset);
+            assert_eq!(offset, len, "{space:?} did not write a full block");
+            assert_ne!(out[len - 1], 0, "{space:?} did not write the final byte");
+            assert_eq!(out[len], 0, "{space:?} wrote beyond the full block");
+        }
+    }
+
+    #[cfg(all(feature = "x86", any(target_arch = "x86", target_arch = "x86_64")))]
+    #[test]
+    fn avx2_idct_short_output() {
+        let options = DecoderOptions::new_fast();
+        if !options.use_avx2() {
+            return;
+        }
+        let idct = choose_idct_func(&options);
+        for ac in [0, 10] {
+            let mut coeff = [0; 64];
+            coeff[1] = ac;
+            let mut expected = [0; 64];
+            idct_int(&mut coeff.clone(), &mut expected, 8);
+            let mut output = [-1; 9];
+            idct(&mut coeff, &mut output, 8);
+            assert_eq!(output[..8], expected[..8], "first row, AC = {ac}");
+            assert_eq!(output[8], -1, "incomplete row, AC = {ac}");
+        }
+    }
 
     #[test]
     fn idct_test0() {
@@ -179,7 +231,12 @@ mod tests {
             choose_idct_func(&DecoderOptions::new_fast()),
             choose_idct_4x4_func(&DecoderOptions::new_fast()),
         ];
-        let dct_names = vec!["safe idct", "safe idct 4x4", "fast idct", "fast idct 4x4"];
+        let dct_names = vec![
+            "safe idct",
+            "safe idct 4x4",
+            "fast idct",
+            "fast idct 4x4",
+        ];
 
         let mut color = vec![];
 

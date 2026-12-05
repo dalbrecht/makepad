@@ -1,3 +1,4 @@
+use relax_api::relax_api;
 use crate::heap::*;
 use crate::makepad_live_id::live_id::*;
 use crate::makepad_live_id::makepad_live_id_macros::*;
@@ -14,12 +15,17 @@ pub(crate) enum State {
     Array(ScriptArray),
 }
 
+#[relax_api(handle, run)]
 #[derive(Default)]
 pub struct JsonParser {
-    index: u32,
+    pub(crate) index: u32,
     pub root: ScriptValue,
     pub(crate) state: Vec<State>,
     pub errors: Vec<(u32, String)>,
+    /// A `-` seen in value position, waiting for its number. The tokenizer
+    /// emits the sign as its own Operator token, so without this every
+    /// negative value (and, in an object, its whole key) was dropped.
+    negate: bool,
 }
 
 impl JsonParser {
@@ -29,6 +35,16 @@ impl JsonParser {
         self.state.clear();
         self.state.push(State::Root);
         self.errors.clear();
+        self.negate = false;
+    }
+
+    /// Applies a pending `-` to a freshly-read number.
+    fn signed(&mut self, v: f64) -> f64 {
+        if self.negate {
+            self.negate = false;
+            return -v;
+        }
+        v
     }
 }
 
@@ -38,6 +54,10 @@ impl JsonParser {
             State::RootMaybeObject => {
                 let key = self.root;
                 let new_obj = heap.new_object();
+                if heap.allocation_error_pending {
+                    self.root = NIL;
+                    return;
+                }
                 heap.set_string_keys(new_obj);
                 self.root = new_obj.into();
                 match tok {
@@ -61,6 +81,13 @@ impl JsonParser {
                 }
             }
             State::Root => {
+                if let ScriptToken::Operator(op) = tok {
+                    if op == id!(-) {
+                        self.negate = true;
+                        self.state.push(State::Root);
+                        return;
+                    }
+                }
                 match tok {
                     ScriptToken::Identifier(id) => match id {
                         id!(true) => self.root = TRUE.into(),
@@ -76,11 +103,13 @@ impl JsonParser {
                         self.state.push(State::RootMaybeObject);
                     }
                     ScriptToken::U40(v) => {
-                        self.root = (v as f64).into();
+                        let n = self.signed(v as f64);
+                        self.root = n.into();
                         self.state.push(State::RootMaybeObject);
                     }
                     ScriptToken::F64(v) => {
-                        self.root = v.into();
+                        let n = self.signed(v);
+                        self.root = n.into();
                         self.state.push(State::RootMaybeObject);
                     }
                     ScriptToken::Color(v) => {
@@ -90,6 +119,10 @@ impl JsonParser {
                     ScriptToken::OpenCurly => {
                         // object
                         let new_obj = heap.new_object();
+                        if heap.allocation_error_pending {
+                            self.root = NIL;
+                            return;
+                        }
                         heap.set_string_keys(new_obj);
                         self.root = new_obj.into();
                         self.state.push(State::ObjectKey(new_obj));
@@ -97,6 +130,10 @@ impl JsonParser {
                     ScriptToken::OpenSquare => {
                         //
                         let new_arr = heap.new_array();
+                        if heap.allocation_error_pending {
+                            self.root = NIL;
+                            return;
+                        }
                         self.root = new_arr.into();
                         self.state.push(State::Array(new_arr));
                     }
@@ -135,6 +172,9 @@ impl JsonParser {
                     ScriptToken::OpenCurly => {
                         // object
                         let new_obj = heap.new_object();
+                        if heap.allocation_error_pending {
+                            return;
+                        }
                         heap.set_string_keys(new_obj);
                         self.state.push(State::ObjectColon(obj, new_obj.into()));
                         self.state.push(State::ObjectKey(new_obj));
@@ -142,6 +182,9 @@ impl JsonParser {
                     ScriptToken::OpenSquare => {
                         //
                         let new_arr = heap.new_array();
+                        if heap.allocation_error_pending {
+                            return;
+                        }
                         self.state.push(State::ObjectColon(obj, new_arr.into()));
                         self.state.push(State::Array(new_arr));
                     }
@@ -198,6 +241,15 @@ impl JsonParser {
                 }
             },
             State::ObjectValue(obj, key) => {
+                // A leading `-` is its own token; keep waiting for the number
+                // it belongs to instead of consuming the value slot.
+                if let ScriptToken::Operator(op) = tok {
+                    if op == id!(-) {
+                        self.negate = true;
+                        self.state.push(State::ObjectValue(obj, key));
+                        return;
+                    }
+                }
                 self.state.push(State::ObjectKey(obj));
                 match tok {
                     ScriptToken::Identifier(id) => match id {
@@ -210,10 +262,12 @@ impl JsonParser {
                         heap.set_value_def(obj, key, v);
                     }
                     ScriptToken::U40(v) => {
-                        heap.set_value_def(obj, key, (v as f64).into());
+                        let n = self.signed(v as f64);
+                        heap.set_value_def(obj, key, n.into());
                     }
                     ScriptToken::F64(v) => {
-                        heap.set_value_def(obj, key, v.into());
+                        let n = self.signed(v);
+                        heap.set_value_def(obj, key, n.into());
                     }
                     ScriptToken::Color(v) => {
                         heap.set_value_def(obj, key, v.into());
@@ -221,6 +275,9 @@ impl JsonParser {
                     ScriptToken::OpenCurly => {
                         // object
                         let new_obj = heap.new_object();
+                        if heap.allocation_error_pending {
+                            return;
+                        }
                         heap.set_string_keys(new_obj);
                         heap.set_value_def(obj, key, new_obj.into());
                         self.state.push(State::ObjectKey(new_obj));
@@ -228,6 +285,9 @@ impl JsonParser {
                     ScriptToken::OpenSquare => {
                         //
                         let new_arr = heap.new_array();
+                        if heap.allocation_error_pending {
+                            return;
+                        }
                         heap.set_value_def(obj, key, new_arr.into());
                         self.state.push(State::Array(new_arr));
                     }
@@ -260,6 +320,13 @@ impl JsonParser {
                 }
             }
             State::Array(arr) => {
+                if let ScriptToken::Operator(op) = tok {
+                    if op == id!(-) {
+                        self.negate = true;
+                        self.state.push(State::Array(arr));
+                        return;
+                    }
+                }
                 self.state.push(State::Array(arr));
                 // alright we can parse a value or ]
                 match tok {
@@ -273,10 +340,12 @@ impl JsonParser {
                         heap.array_push_unchecked(arr, v);
                     }
                     ScriptToken::U40(v) => {
-                        heap.array_push_unchecked(arr, (v as f64).into());
+                        let n = self.signed(v as f64);
+                        heap.array_push_unchecked(arr, n.into());
                     }
                     ScriptToken::F64(v) => {
-                        heap.array_push_unchecked(arr, v.into());
+                        let n = self.signed(v);
+                        heap.array_push_unchecked(arr, n.into());
                     }
                     ScriptToken::Color(v) => {
                         heap.array_push_unchecked(arr, ScriptValue::from_color(v));
@@ -284,6 +353,9 @@ impl JsonParser {
                     ScriptToken::OpenCurly => {
                         // object
                         let new_obj = heap.new_object();
+                        if heap.allocation_error_pending {
+                            return;
+                        }
                         heap.set_string_keys(new_obj);
                         heap.array_push_unchecked(arr, new_obj.into());
                         self.state.push(State::ObjectKey(new_obj));
@@ -291,6 +363,9 @@ impl JsonParser {
                     ScriptToken::OpenSquare => {
                         //
                         let new_arr = heap.new_array();
+                        if heap.allocation_error_pending {
+                            return;
+                        }
                         heap.array_push_unchecked(arr, new_arr.into());
                         self.state.push(State::Array(new_arr));
                     }
@@ -322,7 +397,7 @@ impl JsonParser {
     }
 
     pub fn parse(&mut self, tokens: &[ScriptTokenPos], heap: &mut ScriptHeap) {
-        while self.index < tokens.len() as u32 && self.state.len() > 0 {
+        while self.index < tokens.len() as u32 && !self.state.is_empty() && !heap.allocation_error_pending {
             let tok = if let Some(tok) = tokens.get(self.index as usize) {
                 tok.token.clone()
             } else {
@@ -331,21 +406,31 @@ impl JsonParser {
             self.parse_step(tok, heap);
             self.index += 1;
         }
+        if heap.allocation_error_pending {
+            self.root = NIL;
+        }
     }
 }
 
+#[relax_api(handle, default, run)]
 #[derive(Default)]
 pub struct JsonParserThread {
     pub tokenizer: ScriptTokenizer,
     pub parser: JsonParser,
 }
 
+#[relax_api(run)]
 impl JsonParserThread {
+    #[relax_api(run)]
     pub fn read_json(&mut self, json: &str, heap: &mut ScriptHeap) -> ScriptValue {
         self.tokenizer.clear();
         self.parser.clear();
         self.tokenizer.tokenize(json, heap);
+        if heap.allocation_error_pending { return NIL; }
+        self.tokenizer.finish(heap);
+        if heap.allocation_error_pending { return NIL; }
         self.parser.parse(&self.tokenizer.tokens, heap);
+        if heap.allocation_error_pending { return NIL; }
         return self.parser.root;
     }
 }

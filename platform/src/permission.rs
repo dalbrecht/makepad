@@ -22,6 +22,22 @@ pub enum Permission {
     /// Unsupported on: iOS, macOS, Web
     /// Auto-granted on: Windows, Linux
     SceneAccess,
+    /// Permission to access the device location (precise).
+    ///
+    /// Required on: iOS, Android, macOS, Web
+    /// Auto-granted on: Windows, Linux (no location service there yet)
+    Location,
+    /// Permission to capture a display, window, or screen region.
+    ScreenCapture,
+}
+
+impl Permission {
+    pub(crate) fn host_grant(self) -> crate::script::HostGrants {
+        match self {
+            Self::ScreenCapture => crate::script::HostGrants::SCREEN_CAPTURE,
+            _ => crate::script::HostGrants::DEVICE_IO,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]

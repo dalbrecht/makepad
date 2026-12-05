@@ -18,7 +18,7 @@ script_mod! {
 
     mod.draw.DrawIcoSolid = mod.std.set_type_default() do #(DrawIcoSolid::script_shader(vm)){
         alpha_blend: false
-        backface_culling: true
+        cull_mode: @Back
         vertex_pos: vertex_position(vec4f)
         fb0: fragment_output(0, vec4f)
         draw_call: uniform_buffer(draw.DrawCallUniforms)
@@ -51,7 +51,7 @@ script_mod! {
 
         sample_env: fn(dir: vec3f) -> vec3f {
             if self.u_has_env_texture > 0.5 {
-                return self.env_texture.sample_as_bgra(dir).xyz
+                return self.env_texture.sample(dir).xyz
             }
             let t = clamp(dir.y * 0.5 + 0.5, 0.0, 1.0);
             return mix(vec3(0.05, 0.055, 0.065), vec3(0.42, 0.48, 0.56), t)
@@ -110,7 +110,7 @@ script_mod! {
         diffuse: vec4(0.63, 0.65, 0.69, 1.0)
         color: vec4(0.95, 0.62, 0.28, 1.0)
         draw_ico: mod.draw.DrawIcoSolid{
-            backface_culling: true
+            cull_mode: @Back
             ambient: 0.16
             key_strength: 0.78
             fill_strength: 0.30
@@ -196,7 +196,7 @@ impl DrawIcoSolid {
         self.draw_vars.geometry_id = Some(geometry_id);
         self.apply_uniforms(cx);
         if self.draw_vars.can_instance() {
-            let new_area = cx.add_instance(&self.draw_vars);
+            let new_area = cx.add_instance(&mut self.draw_vars);
             self.draw_vars.area = cx.update_area_refs(self.draw_vars.area, new_area);
         }
     }
