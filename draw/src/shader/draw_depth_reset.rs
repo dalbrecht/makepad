@@ -59,6 +59,7 @@ mod tests {
     #[test]
     fn registered_reset_draws_one_quad_at_the_far_clip_plane() {
         let mut cx = Cx::new(Box::new(|_, _| {}));
+        cx.init_script_vm();
         cx.with_vm(|vm| {
             crate::makepad_platform::script::script_mod(vm);
             crate::script_mod(vm);
