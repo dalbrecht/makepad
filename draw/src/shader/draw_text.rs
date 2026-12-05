@@ -2886,6 +2886,7 @@ mod tests {
     #[test]
     fn emoji_presentation_prefers_color_in_a_lazy_family() {
         let mut cx = Cx::new(Box::new(|_, _| {}));
+        cx.init_script_vm();
         let mut draw = cx.with_vm(|vm| DrawText::script_new(vm));
         let resources = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../widgets/resources");
         let member = |file: &str, lazy| FontMemberDef {
@@ -2913,7 +2914,10 @@ mod tests {
         assert_eq!(plain_faces, [cjk, ui], "plain symbols follow the text chain");
         let fonts = draw.text_style.font_family.ensure_fonts_loaded(&mut cx);
         assert!(!fonts.borrow().is_font_known(emoji), "plain symbols keep the emoji face cold");
-        let cold = fonts.borrow_mut().get_or_load_font_family(draw.text_style.font_family_id());
+        let cold = fonts
+            .borrow_mut()
+            .get_or_load_font_family(draw.text_style.font_family_id())
+            .expect("test font family should load");
         assert_eq!(cold.get_or_shape("❌".into()).glyphs[0].font.id(), ui,
             "without the colour face the existing text glyph wins");
 

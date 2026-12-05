@@ -653,6 +653,7 @@ mod tests {
     #[test]
     fn a_held_icon_draws_its_kept_mesh_after_a_reload_and_a_revert() {
         let mut cx = Cx::new(Box::new(|_, _| {}));
+        cx.init_script_vm();
         let register = |vm: &mut ScriptVm| {
             crate::makepad_platform::script::script_mod(vm);
             crate::script_mod(vm);
