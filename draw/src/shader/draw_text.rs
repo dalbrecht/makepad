@@ -3166,6 +3166,7 @@ mod tests {
     fn many_instances_batches_without_redundant_update_draw_vars() {
         use crate::{draw_list_2d::{DrawList2d, DrawListExt}, makepad_platform::{Area, DrawPass}};
         let mut cx = Cx::new(Box::new(|_, _| {}));
+        cx.init_script_vm();
         let mut draw = cx.with_vm(|vm| {
             crate::script_mod(vm);
             DrawText::script_new_with_default(vm)

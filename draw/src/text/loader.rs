@@ -352,7 +352,10 @@ mod tests {
         loader.define_font_family(family_id, FontFamilyDefinition {
             font_ids: vec![font_id], expected_member_count: 1, diagnostics: Default::default(),
         });
-        let shaped = loader.get_or_load_font_family_rc(family_id).get_or_shape("a".into());
+        let shaped = loader
+            .get_or_load_font_family_rc(family_id)
+            .expect("test font family should load")
+            .get_or_shape("a".into());
         assert_eq!(shaped.glyphs[0].font.id(), font_id);
         drop((first, second, shaped));
         assert!(loader.undefine_font(font_id));
