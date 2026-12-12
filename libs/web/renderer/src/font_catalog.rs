@@ -123,7 +123,7 @@ impl FontCatalog {
             style.ensure_fonts_loaded(cx);
             let family = cx.get_global::<Rc<RefCell<Fonts>>>().borrow_mut()
                 .get_or_load_font_family(style.font_family_id());
-            family.fonts().first().map_or_else(|| FontFaceBytes::empty(name), |font| face_from_draw(font, name))
+            family.as_ref().and_then(|family| family.fonts().first()).map_or_else(|| FontFaceBytes::empty(name), |font| face_from_draw(font, name))
         });
         let order = if cx.font_set().prefers_system_fonts() { FallbackOrder::SystemFirst } else { FallbackOrder::BundledFirst };
         let catalog = Self::over(bundled, order, Some([styles[0].font_family_id(), styles[1].font_family_id()]));

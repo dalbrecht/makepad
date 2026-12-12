@@ -201,7 +201,9 @@ fn macos_google_fallback_chain_applies_ascent_only_when_helvetica_wins() {
             let (_, laidout) = settle_font(&mut cx, &mut fonts, &spec, None);
             let font = &laidout.rows[0].glyphs[0].font;
             let id = fonts.style_for(&mut cx, &spec).font_family_id();
-            let resolved = cx.get_global::<Rc<RefCell<Fonts>>>().borrow_mut().get_or_load_font_family(id);
+            let resolved = cx.get_global::<Rc<RefCell<Fonts>>>().borrow_mut()
+                .get_or_load_font_family(id)
+                .expect("test font family should load");
             assert_eq!(font.id(), resolved.fonts().first().unwrap().id(), "first installed face");
             assert_family(font, winner);
             close(winner, font.ascender_in_ems(), raw_face_metrics(font).0 + extra, 1e-5);
