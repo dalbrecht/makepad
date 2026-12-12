@@ -78,7 +78,7 @@ impl FontCatalog {
             style.ensure_fonts_loaded(cx);
             let family = cx.get_global::<Rc<RefCell<Fonts>>>().borrow_mut()
                 .get_or_load_font_family(style.font_family_id());
-            family.fonts().first().map_or_else(
+            family.as_ref().and_then(|family| family.fonts().first()).map_or_else(
                 || FontFaceBytes { data: Arc::default(), face_index: 0, weight: 400,
                     italic: false, family_lower: name.into() },
                 |font| FontFaceBytes::from_draw(font, name))

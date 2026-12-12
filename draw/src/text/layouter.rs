@@ -502,7 +502,20 @@ impl Layouter {
     /// asks for again.
     pub fn layout_uncached(&mut self, params: impl LayoutParams) -> Rc<LaidoutText> {
         let params = params.to_owned();
-        let family = self.get_or_load_font_family(params.style.font_family_id);
+        let Some(family) = self.get_or_load_font_family(params.style.font_family_id) else {
+            let result = Rc::new(LaidoutText {
+                text: params.text,
+                size_in_lpxs: Size::ZERO,
+                rows: Vec::new(),
+                has_missing_glyph: false,
+                is_truncated: false,
+                line_break_before_next_run: Default::default(),
+                is_trailing_glue_reserved: false,
+            });
+            self.check_missing(&result);
+            self.note_glyphs(&result);
+            return result;
+        };
         // The family's fonts, with a shaper that keeps nothing.
         let settings = shaper::Settings { cache_size: 0 };
         #[cfg(any(target_arch = "wasm32", test))]
@@ -2967,7 +2980,9 @@ mod tests {
         // A miss asks the closure first, so this tells whether the family's shaper kept `text`.
         let shaper_kept = |layouter: &mut Layouter, text: &str| {
             let mut missed = false;
-            let family = layouter.get_or_load_font_family(LATIN_FAMILY.into());
+            let family = layouter
+                .get_or_load_font_family(LATIN_FAMILY.into())
+                .expect("test font family should load");
             family.get_or_shape_with(text.into(), |_, _| {
                 missed = true;
                 None

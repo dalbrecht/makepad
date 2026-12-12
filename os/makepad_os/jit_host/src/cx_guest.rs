@@ -287,7 +287,9 @@ impl CxGuest {
         let draw = &label.draw_text;
         let size = draw.text_style.font_size * 96.0 / 72.0 * draw.font_scale;
         let fonts = self.cx.get_global::<Rc<RefCell<Fonts>>>().clone();
-        let family = fonts.borrow_mut().get_or_load_font_family(draw.text_style.font_family_id());
+        let Some(family) = fonts.borrow_mut().get_or_load_font_family(draw.text_style.font_family_id()) else {
+            return Err("label font family did not load".into());
+        };
         let shaped = family.get_or_shape(text.into());
         let mut cpu = 0;
         for g in &shaped.glyphs {

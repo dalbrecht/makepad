@@ -402,7 +402,9 @@ impl PrefixFaces {
             return Poll::Pending;
         }
         // Only the explicit face is eager. An unavailable face leaves the family empty.
-        let font = fonts.get_or_load_font_family(family).fonts().first().cloned();
+        let font = fonts
+            .get_or_load_font_family(family)
+            .and_then(|family| family.fonts().first().cloned());
         drop(fonts);
         const MAX_SETTLED_PREFIX_FACES: usize = 256;
         let faces = cx.get_global::<Self>();
