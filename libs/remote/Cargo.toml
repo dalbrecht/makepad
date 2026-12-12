@@ -1,0 +1,37 @@
+[package]
+name = "makepad-remote"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "Remote file-sync and cargo runner for Makepad"
+default-run = "makepad-remote"
+
+[dependencies]
+makepad-thread-local = { path = "../thread_local", version = "1.0.0" }
+makepad-base64 = { path = "../base64" }
+makepad-core-util = { path = "../core_util", version = "0.1.0" }
+makepad-network = { path = "../../platform/network" }
+makepad-remote-core = { path = "../remote_core", version = "0.1.0" }
+makepad-toml-parser = { path = "../toml_parser", version = "1.0.0" }
+makepad-strict-json = { path = "../strict_json", version = "0.1.0" }
+
+[features]
+# MakepadOS's resident JIT image (see makepad-network's feature of the same name).
+makepados = ["makepad-network/makepados"]
+
+[lib]
+name = "makepad_remote"
+path = "src/lib.rs"
+
+[[bin]]
+name = "makepad-remote"
+path = "src/main.rs"
+
+[[bin]]
+name = "mapfleet"
+path = "src/bin/mapfleet.rs"
+
+[target.'cfg(windows)'.dependencies.windows]
+package = "makepad-windows-sys"
+path = "../windows/sys"
+version = "0.1.0"

@@ -1,0 +1,646 @@
+#![forbid(unsafe_code)]
+//! Element attributes, form values, geometry and the two live attribute wrappers.
+use crate::dom_adapter::is_checked;
+use crate::js_host::{accessor,arg,field,method,with_host,HostClass,WebHost};
+use crate::tree_build::{control_value,is_range,range_params,layout_id};
+use makepad_js::error::JsResult;
+use makepad_js::vm::Vm;
+use makepad_js::{Atom,JsContext,JsValue,ObjId,PropFlags};
+use crate::js_host::own;
+use crate::custom_elements_js::{mutated,set_attr as ce_attr};
+use makepad_web_css::{parse_inline_style};
+use makepad_web_dom::NodeId;
+use makepad_web_layout::{LineItem, PaintContent, PaintableTree};
+use makepad_web_net::Url;
+use makepad_web_types::Rect;
+
+pub(crate) fn install(vm: &mut Vm, h: &WebHost) {
+    let el = h.protos["Element"];
+    for (name,cb) in [
+        ("getAttribute", get_attr as makepad_js::NativeCallback), ("setAttribute",set_attr),
+        ("hasAttribute",has_attr), ("removeAttribute",remove_attr),
+    ] { method(vm,el,name,if name == "setAttribute" {2} else {1},cb); }
+    macro_rules! props {
+        ($($key:literal),+) => { $(accessor(vm,el,$key,Some(|cx,t,_| property(cx,t,$key)),
+            Some(|cx,t,a| assign(cx,t,$key,arg(a,0))));)+ };
+    }
+    props!("id","className","value","checked","disabled","name","type","href","rel","src","placeholder","hidden",
+        "readOnly","selected","scrollTop","scrollLeft","min","max","step","valueAsNumber","style");
+    macro_rules! getters {
+        ($($key:literal),+) => { $(accessor(vm,el,$key,Some(|cx,t,_| property(cx,t,$key)),None);)+ };
+    }
+    accessor(vm,el,"classList",Some(|cx,t,_| property(cx,t,"classList")),
+        Some(|cx,t,a| assign(cx,t,"className",arg(a,0))));
+    getters!("clientWidth","clientHeight","scrollWidth","scrollHeight","offsetWidth","offsetHeight");
+    method(vm,el,"getBoundingClientRect",0,|cx,t,_| property(cx,t,"rect"));
+    method(vm,el,"getClientRects",0,|cx,t,_| property(cx,t,"rects"));
+    let script = h.protos["HTMLScriptElement"];
+    macro_rules! script_props { ($($key:literal),+) => { $(accessor(vm,script,$key,Some(|cx,t,_| property(cx,t,$key)),
+        Some(|cx,t,a| assign(cx,t,$key,arg(a,0))));)+ }; }
+    script_props!("async","noModule","defer","language","fetchPriority");
+    accessor(vm,h.protos["HTMLElement"],"lang",Some(|cx,t,_| property(cx,t,"lang")),Some(|cx,t,a| assign(cx,t,"lang",arg(a,0))));
+    // HTML §3.2.6.1: `title` reflects the content attribute.
+    accessor(vm,h.protos["HTMLElement"],"title",Some(|cx,t,_| property(cx,t,"title")),Some(|cx,t,a| assign(cx,t,"title",arg(a,0))));
+    accessor(vm,h.protos["HTMLObjectElement"],"data",Some(|cx,t,_| property(cx,t,"data")),Some(|cx,t,a| assign(cx,t,"data",arg(a,0))));
+    let list = h.protos["DOMRectList"];
+    accessor(vm, list, "length", Some(|cx, t, _| with_host(cx, |vm, h| {
+        Ok(JsValue::number(h.receiver_id(vm, t, HostClass::DomRectList)? as f64))
+    })), None);
+    method(vm,list,"item",1,|cx,t,a| {
+        if a.is_empty() { return Err(cx.vm.type_error("Expected an index")); }
+        let i = cx.to_uint32(a[0])?;
+        let length = with_host(cx, |vm, h| h.receiver_id(vm, t, HostClass::DomRectList))?;
+        if u64::from(i) < length { cx.get_index(t, i as usize) } else { Ok(JsValue::NULL) }
+    });
+    vm.define_value(list, Atom::SYM_ITERATOR, JsValue::from_obj(vm.realm.array_values), PropFlags::HIDDEN);
+    method(vm,el,"focus",0,|cx,t,a| focus_element(cx,t,a,true));
+    method(vm,el,"blur",0,|cx,t,a| focus_element(cx,t,a,false));
+    method(vm,el,"setPointerCapture",1,|cx,t,a| capture(cx,t,a,"set"));
+    method(vm,el,"releasePointerCapture",1,|cx,t,a| capture(cx,t,a,"release"));
+    method(vm,el,"hasPointerCapture",1,|cx,t,a| capture(cx,t,a,"has"));
+    accessor(vm,h.protos["Document"],"activeElement",Some(|cx,t,_| with_host(cx,|vm,h| {
+        let (doc, mut f) = (h.node(vm,t,HostClass::Node)?, h.input.focus);
+        // Focus inside a child frame shows as that frame's <iframe> in this document.
+        while let Some(n) = f.filter(|&n| h.owner_document(n) != doc) { f = h.frames.frame_of_doc(h.owner_document(n)); }
+        let active = f.map(|f| h.page.dom.retarget(f,doc)).or_else(|| h.page.dom.descendants(doc)
+            .find(|&n| h.page.dom.element_data(n).is_some_and(|e| e.is_html("body"))));
+        Ok(active.map_or(JsValue::NULL,|n| h.wrap_node(vm,n)))
+    })),None);
+    accessor(vm,el,"dataset",Some(dataset),None);
+    let style = h.protos["CSSStyleDeclaration"];
+    method(vm,style,"setProperty",2,|cx,t,a| style_method(cx,t,a,"set"));
+    method(vm,style,"getPropertyValue",1,|cx,t,a| style_method(cx,t,a,"get"));
+    method(vm,style,"getPropertyPriority",1,|cx,t,a| style_method(cx,t,a,"priority"));
+    method(vm,style,"removeProperty",1,|cx,t,a| style_method(cx,t,a,"remove"));
+    accessor(vm,style,"cssText",Some(|cx,t,_| css_text(cx,t,None)),Some(|cx,t,a| css_text(cx,t,Some(arg(a,0)))));
+    // The camelCase property accessors come from `cssom_js::install`.
+}
+
+pub(crate) fn changed(h: &mut WebHost, n: NodeId, key: &str) {
+    canvas_attr_changed(h,n,key);
+    // The content language inherits: `:lang()` and locale-tailored text restyle the subtree.
+    h.dirty.style |= matches!(key,"lang"|"xml:lang");
+    crate::frames::attr_changed(h, n, key);
+    crate::html_media::attr_changed(h, n, key);
+    crate::media_js::picture_attr_changed(h, n, key);
+    h.dirty.hints |= matches!(key,"width"|"height"|"type");
+    if let Some(kind) = key.strip_prefix("on") {
+        let active_doc = h.is_active_doc(h.owner_document(n));
+        let owner = h.owner_document(n);
+        let frame = h.frames.frame_of_doc(owner);
+        h.events.sync_attribute_for(&mut h.page.dom, n, kind, active_doc, frame);
+    }
+}
+fn get_attr(cx: &mut JsContext,t: JsValue,a: &[JsValue]) -> JsResult<JsValue> {
+    let key = cx.to_string(arg(a,0))?;
+    with_host(cx,|vm,h| {
+        let n = h.node(vm,t,HostClass::Node)?;
+        Ok(h.get_attr_qualified(n,&key).map_or(JsValue::NULL,|s| vm.new_string(&s)))
+    })
+}
+fn has_attr(cx: &mut JsContext,t: JsValue,a: &[JsValue]) -> JsResult<JsValue> {
+    Ok(JsValue::from_bool(!get_attr(cx,t,a)?.is_null()))
+}
+fn set_attr(cx: &mut JsContext,t: JsValue,a: &[JsValue]) -> JsResult<JsValue> {
+    if a.len() < 2 { return Err(cx.vm.type_error("setAttribute requires 2 arguments")); }
+    let key = cx.to_string(a[0])?.to_string();
+    let value = crate::trusted_types_js::verify_script_src(cx, t, &key, a[1])?;
+    let value = cx.to_string(value)?.to_string();
+    let value = with_host(cx,|vm,h| {
+        let n = h.node(vm,t,HostClass::Node)?;
+        h.set_attr_qualified(vm, n, &key, &value)?;
+        Ok(JsValue::UNDEFINED)
+    })?;
+    mutated(cx,value)
+}
+fn remove_attr(cx: &mut JsContext,t: JsValue,a: &[JsValue]) -> JsResult<JsValue> {
+    let key = cx.to_string(arg(a,0))?.to_string();
+    let value = with_host(cx,|vm,h| {
+        let n = h.node(vm,t,HostClass::Node)?;
+        h.remove_attr_qualified(n, &key);
+        Ok(JsValue::UNDEFINED)
+    })?;
+    mutated(cx,value)
+}
+fn attr_to_camel(attr: &str) -> Option<String> {
+    if attr.bytes().any(|b| b.is_ascii_uppercase()) { return None; }
+    let mut chars = attr.strip_prefix("data-")?.chars().peekable();
+    let mut name = String::new();
+    while let Some(c) = chars.next() {
+        if c == '-' && chars.peek().is_some_and(char::is_ascii_lowercase) {
+            name.push(chars.next().unwrap().to_ascii_uppercase());
+        } else { name.push(c); }
+    }
+    Some(name)
+}
+
+fn camel_to_attr(key: &str) -> Option<String> {
+    if key.as_bytes().windows(2).any(|p| p[0] == b'-' && p[1].is_ascii_lowercase()) { return None; }
+    let mut attr = String::from("data-");
+    for c in key.chars() {
+        if c.is_ascii_uppercase() { attr.push('-'); }
+        attr.push(c.to_ascii_lowercase());
+    }
+    Some(attr)
+}
+
+pub(crate) fn build_dataset_handler(vm: &mut Vm) -> ObjId {
+    let handler = vm.alloc_ordinary(None);
+    // Keep the original descriptor operations for ordinary symbol properties.
+    let reflect = own(vm,vm.global,"Reflect").as_obj().unwrap();
+    for (name,slot) in [("defineProperty","defineSymbol"),("getOwnPropertyDescriptor","symbolDescriptor")] {
+        let f = own(vm,reflect,name);
+        field(vm,handler,slot,f);
+    }
+    method(vm,handler,"get",3,|cx,_,a| {
+        let key = cx.to_property_key(a[1])?;
+        if let Some(value) = dataset_value(cx,a)? { return Ok(value); }
+        cx.get_prop(a[0].as_obj().unwrap(),key,a[2])
+    });
+    method(vm,handler,"set",4,|cx,_,a| {
+        if a[1].is_symbol() {
+            let key = cx.to_property_key(a[1])?;
+            return cx.set_prop(a[0].as_obj().unwrap(),key,a[2],a[3]).map(JsValue::from_bool);
+        }
+        let attr = dataset_name(cx,a[1])?;
+        write_dataset(cx,a[0],&attr,a[2])
+    });
+    method(vm,handler,"has",2,|cx,_,a| {
+        if dataset_value(cx,a)?.is_some() { return Ok(JsValue::TRUE); }
+        let key = cx.to_property_key(a[1])?;
+        cx.mop_has(a[0].as_obj().unwrap(),key).map(JsValue::from_bool)
+    });
+    method(vm,handler,"deleteProperty",2,|cx,_,a| {
+        if a[1].is_symbol() {
+            let key = cx.to_property_key(a[1])?;
+            return cx.mop_delete(a[0].as_obj().unwrap(),key).map(JsValue::from_bool);
+        }
+        let Some(attr) = camel_to_attr(&cx.to_string(a[1])?) else { return Ok(JsValue::TRUE) };
+        let removed = with_host(cx,|vm,h| {
+            let n = h.node(vm,a[0],HostClass::DomStringMap)?;
+            let found = h.page.dom.has_attr(n,&attr);
+            if found { ce_attr(h,n,&attr,None); changed(h,n,&attr); }
+            Ok(found)
+        })?;
+        if removed { mutated(cx,JsValue::TRUE)?; }
+        Ok(JsValue::TRUE)
+    });
+    method(vm,handler,"ownKeys",1,|cx,_,a| with_host(cx,|vm,h| {
+        let n = h.node(vm,a[0],HostClass::DomStringMap)?;
+        let mut keys: Vec<_> = h.page.dom.element_data(n).into_iter().flat_map(|el| &el.attrs)
+            .filter_map(|attr| attr_to_camel(&attr.name)).map(|k| vm.new_string(&k)).collect();
+        for atom in vm.own_keys(a[0].as_obj().unwrap()) {
+            if vm.atoms.is_symbol(atom) { keys.push(vm.atom_to_value(atom)); }
+        }
+        Ok(JsValue::from_obj(vm.new_array(keys)))
+    }));
+    method(vm,handler,"getOwnPropertyDescriptor",2,|cx,t,a| {
+        if a[1].is_symbol() {
+            let f = own(cx.vm,t.as_obj().unwrap(),"symbolDescriptor");
+            return cx.call(f,t,a);
+        }
+        let Some(value) = dataset_value(cx,a)? else { return Ok(JsValue::UNDEFINED) };
+        let desc = cx.vm.new_object();
+        field(cx.vm,desc,"value",value);
+        for k in ["configurable","enumerable","writable"] { field(cx.vm,desc,k,JsValue::TRUE); }
+        Ok(JsValue::from_obj(desc))
+    });
+    method(vm,handler,"preventExtensions",1,|_,_,_| Ok(JsValue::FALSE));
+    method(vm,handler,"defineProperty",3,|cx,t,a| {
+        if a[1].is_symbol() {
+            let f = own(cx.vm,t.as_obj().unwrap(),"defineSymbol");
+            return cx.call(f,t,a);
+        }
+        let attr = dataset_name(cx,a[1])?;
+        let desc = a[2].as_obj().unwrap();
+        for k in ["get","set"] {
+            let atom = cx.vm.atoms.intern(k);
+            if cx.vm.get_own(desc,atom).is_some() { return Ok(JsValue::FALSE); }
+        }
+        for k in ["configurable","enumerable","writable"] {
+            let v = own(cx.vm,desc,k);
+            if !v.is_undefined() && !cx.vm.truthy(v) { return Ok(JsValue::FALSE); }
+        }
+        if cx.vm.get_own(desc,makepad_js::Atom::VALUE).is_none() && with_host(cx,|vm,h| {
+            let n = h.node(vm,a[0],HostClass::DomStringMap)?;
+            Ok(h.page.dom.has_attr(n,&attr))
+        })? {
+            return Ok(JsValue::TRUE);
+        }
+        let v = own(cx.vm,desc,"value");
+        write_dataset(cx,a[0],&attr,v)
+    });
+    handler
+}
+
+fn dataset_value(cx: &mut JsContext, a: &[JsValue]) -> JsResult<Option<JsValue>> {
+    if a[1].is_symbol() { return Ok(None); }
+    let Some(attr) = camel_to_attr(&cx.to_string(a[1])?) else { return Ok(None) };
+    with_host(cx,|vm,h| {
+        let n = h.node(vm,a[0],HostClass::DomStringMap)?;
+        Ok(h.page.dom.get_attr(n,&attr).map(|s| vm.new_string(s)))
+    })
+}
+
+fn dataset_name(cx: &mut JsContext, key: JsValue) -> JsResult<String> {
+    if let Some(attr) = camel_to_attr(&cx.to_string(key)?) { return Ok(attr); }
+    with_host(cx,|vm,h| Err(h.dom_exception(vm,"SyntaxError","Invalid DOMStringMap property name")))
+}
+
+fn write_dataset(cx: &mut JsContext,target: JsValue,attr: &str,value: JsValue) -> JsResult<JsValue> {
+    let value = cx.to_string(value)?;
+    with_host(cx,|vm,h| {
+        let n = h.node(vm,target,HostClass::DomStringMap)?;
+        ce_attr(h,n,attr,Some(&value));
+        changed(h,n,attr);
+        Ok(())
+    })?;
+    mutated(cx,JsValue::TRUE)
+}
+
+fn dataset(cx: &mut JsContext,t: JsValue,_: &[JsValue]) -> JsResult<JsValue> {
+    with_host(cx,|vm,h| {
+        let n = h.node(vm,t,HostClass::Node)?;
+        if let Some(&obj) = h.dataset_to_obj.get(&n) { return Ok(JsValue::from_obj(obj)); }
+        let target = h.alloc(vm,HostClass::DomStringMap,u64::from(n.0.get()),vec![]);
+        let proxy = vm.alloc_proxy(target.as_obj(), Some(h.intrinsics.unwrap().dataset_handler), false, false);
+        h.dataset_to_obj.insert(n,proxy);
+        Ok(JsValue::from_obj(proxy))
+    })
+}
+
+fn capture(cx: &mut JsContext,t: JsValue,args: &[JsValue],op: &str) -> JsResult<JsValue> {
+    let id = cx.to_integer(arg(args,0))?;
+    with_host(cx,|vm,h| {
+        let n = h.node(vm,t,HostClass::Node)?;
+        if op == "has" { return Ok(JsValue::from_bool(id == 1. && h.input.capture == Some(n))); }
+        if id != 1. { return Err(h.dom_exception(vm,"NotFoundError","Unknown pointer")); }
+        if op == "set" {
+            if !h.page.dom.is_connected(h.page.doc,n) { return Err(h.dom_exception(vm,"InvalidStateError","Detached target")); }
+            if h.input.buttons != 0 { h.input.capture = Some(n); }
+        } else if h.input.capture == Some(n) { h.input.capture = None; }
+        Ok(JsValue::UNDEFINED)
+    })
+}
+
+fn focus_element(cx: &mut JsContext,t: JsValue,args: &[JsValue],on: bool) -> JsResult<JsValue> {
+    let prevent_scroll = if on && arg(args, 0).is_object() {
+        let v = crate::js_host::prop(cx, arg(args, 0), "preventScroll")?;
+        !v.is_undefined() && cx.vm.truthy(v)
+    } else { false };
+    let change = with_host(cx,|vm,h| {
+        let n = h.node(vm,t,HostClass::Node)?;
+        // An element of an active child frame's document takes focus as the top document's do.
+        let live = h.is_in_active_doc(n) && !crate::dom_adapter::is_disabled(&h.page.dom, n);
+        let (old, new) = (h.input.focus, on.then_some(n));
+        if on && live && !prevent_scroll {
+            crate::cssom_runtime::scroll_node_into_view(h, n, crate::cssom_runtime::ScrollAlign::Nearest, crate::cssom_runtime::ScrollAlign::Nearest, false, false, true);
+        }
+        if (!on && old != Some(n)) || (on && !live) { return Ok(None); }
+        h.input.focus_nav_start = None;
+        h.dirty.style |= h.input.carousel.focused_pseudo.take().is_some();
+        if old == new { return Ok(None); }
+        if let Some(node) = old {
+            h.input.focus = None;
+            let old_within = crate::hover_fast::clear_focus_pseudo(h, node);
+            if !crate::hover_fast::try_fast_focus_update(h, &[node], &old_within) {
+                h.dirty.style = true;
+            }
+            if !h.dirty.style {
+                crate::editable::invalidate_focus_text_overflow(h, node);
+                let ok = !h.dirty.layout_pending() && crate::form_build::patch_paint_form(
+                    &mut h.paint_tree, &h.page.dom, node, None, 0,
+                );
+                if ok {
+                    h.paint_cache.invalidate_paint();
+                    h.dirty.paint = true;
+                } else if h.page.dom.element_data(node).is_some_and(|e| e.is_html("textarea")) {
+                    if !h.dirty.local_layout_roots.contains(&node) { h.dirty.local_layout_roots.push(node); }
+                } else if h.page.dom.element_data(node).is_some_and(|e| crate::tree_build::is_text_control(e) || crate::tree_build::is_range(e)) {
+                    h.dirty.layout = true;
+                }
+            }
+        }
+        h.input.focus = new;
+        h.input.caret = 0;
+        if let Some(node) = new {
+            let new_within = crate::hover_fast::set_focus_pseudo(h, node);
+            if h.page.dom.element_data(node).is_some_and(crate::tree_build::is_text_control) {
+                crate::form_build::focus_text(h, node);
+            }
+            if !crate::hover_fast::try_fast_focus_update(h, &[node], &new_within) {
+                h.dirty.style = true;
+            }
+            if !h.dirty.style {
+                crate::editable::invalidate_focus_text_overflow(h, node);
+                let ok = !h.dirty.layout_pending() && crate::form_build::patch_paint_form(
+                    &mut h.paint_tree, &h.page.dom, node, h.input.focus, h.input.caret,
+                );
+                if ok {
+                    h.paint_cache.invalidate_paint();
+                    h.dirty.paint = true;
+                } else if h.page.dom.element_data(node).is_some_and(|e| e.is_html("textarea")) {
+                    if !h.dirty.local_layout_roots.contains(&node) { h.dirty.local_layout_roots.push(node); }
+                } else if h.page.dom.element_data(node).is_some_and(|e| crate::tree_build::is_text_control(e) || crate::tree_build::is_range(e)) {
+                    h.dirty.layout = true;
+                }
+            }
+        }
+        Ok(Some((old,new)))
+    })?;
+    if let Some((old,new)) = change {
+        for (node,kind,bubbles,rel) in [(old,"blur",false,new),(old,"focusout",true,new),(new,"focus",false,old),(new,"focusin",true,old)] {
+            if let Some(n) = node {
+                let (target,event) = with_host(cx,|vm,h| {
+                    let ev = h.new_event(vm,"Event",crate::events_js::LiveEvent::new(kind,bubbles,false,JsValue::NULL)).1;
+                    let rt = rel.map_or(JsValue::NULL, |r| h.wrap_node(vm, r));
+                    field(vm, ev.as_obj().unwrap(), "relatedTarget", rt);
+                    Ok((h.wrap_node(vm,n), ev))
+                })?;
+                crate::events_js::dispatch(cx,target,event)?;
+            }
+        }
+    }
+    Ok(JsValue::UNDEFINED)
+}
+
+fn attr_key(k: &str) -> &str { match k { "noModule"=>"nomodule","className"=>"class","htmlFor"=>"for","readOnly"=>"readonly","fetchPriority"=>"fetchpriority", _=>k } }
+
+pub(crate) fn each_client_rect(tree: &PaintableTree, dom: &makepad_web_dom::Dom, n: NodeId, mut visit: impl FnMut(Rect)) {
+    let id = layout_id(n);
+    let Some(i) = tree.index_of(id) else { return };
+    let node = &tree.nodes[i];
+    if node.content != PaintContent::Inline {
+        if let Some(r) = tree.bounding_client_rect(id) { visit(r); }
+        return;
+    }
+    let Some(block) = node.parent else { return };
+    // A block child splits an inline into runs in sibling anonymous blocks.
+    let collect = |b: usize, visit: &mut dyn FnMut(Rect)| {
+        for line in &tree.nodes[b].lines {
+            for item in &line.items {
+                if let LineItem::InlineBox { node, rect } = item {
+                    if tree.nodes[*node].id == Some(id) {
+                        visit(crate::observers_js::mapped_rect(tree, *node, *rect, None));
+                    }
+                }
+            }
+        }
+    };
+    if let Some(parent) = tree.nodes[block].parent.filter(|_| tree.nodes[block].id.is_none()) {
+        for &sibling in &tree.nodes[parent].children {
+            if tree.nodes[sibling].id.is_none() {
+                collect(sibling, &mut visit);
+            } else if let Some(sid) = tree.nodes[sibling].id {
+                if let Some(sn) = u32::try_from(sid.0).ok().and_then(std::num::NonZeroU32::new).map(NodeId) {
+                    if dom.ancestors(sn).any(|a| a == n) {
+                        if let Some(r) = tree.bounding_client_rect(sid) { visit(r); }
+                    }
+                }
+            }
+        }
+    } else {
+        collect(block, &mut visit);
+    }
+}
+
+fn rect_list(vm: &mut Vm, h: &WebHost, n: NodeId) -> JsResult<JsValue> {
+    let mut rects = Vec::new();
+    each_client_rect(h.holder_tree(n).unwrap_or(&h.paint_tree), &h.page.dom, n, |r| rects.push(r));
+    let list = h.alloc(vm, HostClass::DomRectList, rects.len() as u64, Vec::new());
+    for (i, r) in rects.into_iter().enumerate() {
+        vm.tick()?;
+        let key = vm.atoms.intern(&i.to_string());
+        let rect = crate::observers_js::rect_object(vm, r);
+        vm.define_value(list.as_obj().unwrap(), key, rect, PropFlags(PropFlags::ENUMERABLE));
+    }
+    Ok(list)
+}
+
+pub(crate) fn client_bounds(tree: &PaintableTree, dom: &makepad_web_dom::Dom, n: NodeId) -> Rect {
+    let mut first = None;
+    let mut bounds: Option<Rect> = None;
+    each_client_rect(tree, dom, n, |r| {
+        first.get_or_insert(r);
+        if r.width == 0. || r.height == 0. { return; }
+        bounds = Some(if let Some(prev) = bounds {
+            let (x, y) = (prev.x.min(r.x), prev.y.min(r.y));
+            Rect::new(x, y, prev.right().max(r.right()) - x, prev.bottom().max(r.bottom()) - y)
+        } else { r });
+    });
+    bounds.or(first).unwrap_or_default()
+}
+
+fn property(cx: &mut JsContext,t: JsValue,k: &str) -> JsResult<JsValue> {
+    with_host(cx,|vm,h| {
+        let n = h.node(vm,t,HostClass::Node)?;
+        let dom = &h.page.dom;
+        Ok(match k {
+            "classList" => crate::html_interfaces::wrap_token_list(vm, h, n, "class"),
+            "style" => h.wrap_style(vm,n),
+            "valueAsNumber" => JsValue::number(dom.element_data(n).filter(|e| is_range(e))
+                .map_or(f64::NAN,|el| range_params(el).value(el))),
+            "value" => vm.new_string(&control_value(dom,n)),
+            "checked" => JsValue::from_bool(dom.element_data(n).is_some_and(is_checked)),
+            "selected" if dom.element_data(n).is_some_and(|e| e.is_html("option")) => {
+                JsValue::from_bool(crate::html_controls::option_is_selected(h, n))
+            }
+            "async" => JsValue::from_bool(dom.has_attr(n,"async") || (dom.element_data(n).is_some_and(|e| !e.parser_inserted) && !h.page.non_force_async.contains(&n))),
+            "noModule"|"defer"|"selected"|"readOnly"|"hidden"|"disabled" => JsValue::from_bool(dom.has_attr(n,attr_key(k))),
+            "type" if dom.element_data(n).is_some_and(|e| e.is_html("input")) => {
+                vm.new_string(&crate::form_build::input_type(dom.element_data(n).unwrap()))
+            }
+            "type" if dom.element_data(n).is_some_and(|e| e.is_html("button")) => vm.new_string(crate::form_build::button_type(dom.element_data(n).unwrap())),
+            "fetchPriority" => {
+                let v = dom.get_attr(n, "fetchpriority").map(|s| s.to_ascii_lowercase());
+                let out = match v.as_deref() { Some("high") => "high", Some("low") => "low", _ => "auto" };
+                vm.new_string(out)
+            }
+            "href"|"src"|"data" => vm.new_string(&dom.get_attr(n,k).map(|s| Url::parse_with_base(s,&h.document_base(h.owner_document(n))).map_or_else(|_| s.into(),|u| u.to_string())).unwrap_or_default()),
+            "rect"|"rects"|"clientWidth"|"clientHeight"|"scrollWidth"|"scrollHeight"|"scrollTop"|"scrollLeft"|"offsetWidth"|"offsetHeight" => {
+                h.ensure_layout_for_js();
+                let id = layout_id(n);
+                // The tree of the element's own document: a frame's boxes are in its frame's tree,
+                // in that frame's viewport coordinates.
+                let tree = h.holder_tree(n).unwrap_or(&h.paint_tree);
+                if k == "rect" {
+                    crate::observers_js::rect_object(vm, client_bounds(tree, &h.page.dom, n))
+                } else if k == "rects" {
+                    rect_list(vm, h, n)?
+                } else if matches!(k, "scrollTop" | "scrollLeft") && crate::cssom_view_js::is_document_scroller(h, n) {
+                    let vp = tree.viewport_scroll;
+                    JsValue::number(if k == "scrollTop" { vp.y as f64 } else { vp.x as f64 })
+                } else {
+                    let v = tree.index_of(id).map(|i| {
+                        let b = &tree.nodes[i];
+                        match k { "clientWidth"=>b.padding_box.width,"clientHeight"=>b.padding_box.height,
+                            "scrollWidth"=>b.scroll_size().width,"scrollHeight"=>b.scroll_size().height,
+                            "scrollTop"=>b.scroll_offset.y,"scrollLeft"=>b.scroll_offset.x,
+                            "offsetWidth"=>b.border_box.width,_=>b.border_box.height }
+                    }).unwrap_or(0.0);
+                    // CSSOM View: offset, client and scroll sizes are integers.
+                    JsValue::number(if matches!(k, "scrollTop" | "scrollLeft") { v as f64 } else { (v as f64).round() })
+                }
+            }
+            _ => vm.new_string(dom.get_attr(n,attr_key(k)).unwrap_or("")),
+        })
+    })
+}
+fn assign(cx: &mut JsContext,t: JsValue,k: &str,v: JsValue) -> JsResult<JsValue> {
+    let v = crate::trusted_types_js::verify_script_src(cx, t, k, v)?;
+    let truth = cx.vm.truthy(v);
+    let mut number = 0.0;
+    let value = match k {
+        "noModule"|"async"|"defer"|"checked"|"selected"|"readOnly"|"hidden"|"disabled" => String::new(),
+        "valueAsNumber" => {
+            let value = cx.to_number(v)?;
+            if !value.is_finite() { return Err(cx.vm.type_error("Expected a finite value")); }
+            value.to_string()
+        }
+        "scrollTop"|"scrollLeft" => {
+            number = cx.to_number(v)? as f32;
+            if !number.is_finite() { number = 0.0; }
+            String::new()
+        }
+        _ => cx.to_string(v)?.to_string(),
+    };
+    let value = with_host(cx,|vm,h| {
+        let n = h.node(vm,t,HostClass::Node)?;
+        match k {
+            "value"|"valueAsNumber" => crate::form_build::assign_value(h, n, value),
+            "checked" => {
+                if truth && h.page.dom.element_data(n).is_some_and(|e| e.is_html("input") && crate::form_build::input_type(e) == "radio") {
+                    crate::interaction::pick_radio(h, n);
+                } else if let Some(form) = h.page.dom.form_state_mut(n) {
+                    form.checked = Some(truth);
+                    h.dirty.style = true;
+                }
+            }
+            "selected" if h.page.dom.element_data(n).is_some_and(|e| e.is_html("option")) => {
+                crate::html_controls::set_option_selected(h, n, truth);
+            }
+            "noModule"|"async"|"defer"|"selected"|"readOnly"|"hidden"|"disabled" => {
+                if k == "async" { h.page.non_force_async.insert(n); }
+                ce_attr(h,n,attr_key(k),truth.then_some(""));
+            }
+            "scrollTop"|"scrollLeft" => {
+                h.ensure_layout_for_js();
+                if crate::cssom_view_js::is_viewport_scroller(h, n) {
+                    let mut offset = h.paint_tree.viewport_scroll;
+                    if k == "scrollTop" { offset.y = number; } else { offset.x = number; }
+                    h.scroll_to(None, offset, false);
+                } else {
+                    let id = layout_id(n);
+                    if let Some(i) = h.paint_tree.index_of(id) {
+                        let mut offset = h.paint_tree.nodes[i].scroll_offset;
+                        if k == "scrollTop" { offset.y = number; } else { offset.x = number; }
+                        h.scroll_to(Some(id), offset, false);
+                    }
+                }
+            }
+            _ => { ce_attr(h,n,attr_key(k),Some(&value)); changed(h,n,attr_key(k)); }
+        }
+        Ok(JsValue::UNDEFINED)
+    })?;
+    mutated(cx,value)
+}
+
+fn style_method(cx: &mut JsContext,t: JsValue,a: &[JsValue],op: &str) -> JsResult<JsValue> {
+    let key = cx.to_string(arg(a,0))?;
+    let value = if op == "set" { Some(cx.to_string(arg(a,1))?) } else { None };
+    let priority = if op == "set" && a.len()>2 { cx.to_string(a[2])?.to_string() } else { String::new() };
+    css(cx,t,&key,value.as_deref(),op,&priority)
+}
+
+fn format_decl(d: &makepad_web_css::Declaration) -> String {
+    let raw = d.declaration_value_text();
+    let val = if d.name.starts_with("--") && raw.trim().is_empty() { " " } else { raw.trim() };
+    format!("{}: {}{}", d.name, val, if d.important { " !important" } else { "" })
+}
+
+fn serialize_css_text(text: &str) -> String {
+    let (mut kept, mut css_props) = (Vec::new(), Vec::new());
+    for d in parse_inline_style(text) {
+        let lower = d.name.to_ascii_lowercase();
+        let raw = d.declaration_value_text();
+        let supported = !d.name.starts_with("--") && makepad_web_css::style::is_supported_property(&lower);
+        let ok = if d.name.starts_with("--") {
+            d.name.len() > 2 && makepad_web_css::validate_declaration(&d.name, if raw.is_empty() { " " } else { &raw }).is_some()
+        } else if supported {
+            makepad_web_css::validate_declaration(&d.name, &raw).is_some()
+        } else {
+            crate::svg_embed::validate_svg_presentation_prop(&lower, &raw)
+                || crate::anim_extra::validate_extra_prop(&lower, &raw)
+        };
+        if ok {
+            css_props.push(supported);
+            kept.push(d);
+        }
+    }
+    css_text::serialize_declarations(&kept, &css_props)
+}
+
+pub(crate) fn css(cx: &mut JsContext,t: JsValue,key: &str,value: Option<&str>,op: &str,priority: &str) -> JsResult<JsValue> {
+    let value = with_host(cx,|vm,h| {
+        if op == "get" {
+            if let Some(src) = crate::cssom_js::font_face_src(vm,h,t,key)? { return Ok(vm.new_string(&src)); }
+        }
+        let (owner,text) = crate::cssom_js::decl_text(vm,h,t)?;
+        let declarations = parse_inline_style(&text);
+        let is_custom = key.starts_with("--");
+        let matches = |s: &str| if is_custom { key == s } else { key.eq_ignore_ascii_case(s) };
+        let existing = declarations.iter().rev().find(|d| matches(&d.name));
+        let mut old = makepad_web_css::get_inline_property(&text,key);
+        if key.eq_ignore_ascii_case("transform") { old = crate::cssom_runtime::canonicalize_transform_decl(&old); }
+        if op == "get" { return Ok(vm.new_string(&old)); }
+        if op == "priority" { return Ok(vm.new_string(if existing.is_some_and(|d| d.important) {"important"} else {""})); }
+        if !priority.is_empty() && !priority.eq_ignore_ascii_case("important") { return Ok(JsValue::UNDEFINED); }
+        let removal = op == "remove" || value.is_none_or(|v| if is_custom { v.is_empty() } else { v.trim().is_empty() });
+        if !removal && matches!(owner, crate::cssom_js::DeclOwner::Rule(_, _, true))
+            && (!priority.is_empty() || !makepad_web_css::parser::keyframe_property(key)) {
+            return Ok(JsValue::UNDEFINED);
+        }
+        // A removal takes the property's longhands out of every declaration; a set appends a
+        // later declaration, which takes them over, except from an `!important` one, whose
+        // longhands a normal set must replace in place (CSSOM §6.7.2 "set a CSS declaration").
+        let targets = if is_custom { Vec::new() } else { makepad_web_css::declared_longhands(&format!("{key}: initial;")) };
+        let mut decls: Vec<String> = Vec::new();
+        for d in declarations.iter().filter(|d| !matches(&d.name)) {
+            let targets: &[String] = if removal || (d.important && priority.is_empty()) { &targets } else { &[] };
+            decls.extend(css_text::without_longhands(d, key, targets).unwrap_or_else(|| vec![format_decl(d)]));
+        }
+        if let Some(value) = value.filter(|v| if is_custom { !v.is_empty() } else { !v.trim().is_empty() }) {
+            // CSSOM §6.7.2: a value the property does not take changes nothing.
+            let lower = key.to_ascii_lowercase();
+            let ok = if makepad_web_css::style::is_supported_property(&lower) || is_custom {
+                makepad_web_css::validate_declaration(key,value).is_some()
+            } else {
+                crate::svg_embed::validate_svg_presentation_prop(&lower,value)
+                    || crate::anim_extra::validate_extra_prop(&lower,value)
+            };
+            if !ok { return Ok(JsValue::UNDEFINED); }
+            let candidate = format!("{key}: {value}{}",if priority.is_empty() {""} else {" !important"});
+            let parsed = parse_inline_style(&candidate);
+            if parsed.len()!=1 || !matches(&parsed[0].name) { return Ok(JsValue::UNDEFINED); }
+            decls.push(candidate);
+        }
+        let out = if decls.is_empty() { String::new() } else { format!("{};", decls.join("; ")) };
+        crate::cssom_js::write_decl_text(h,owner,&out);
+        Ok(if op == "remove" { vm.new_string(&old) } else { JsValue::UNDEFINED })
+    })?;
+    mutated(cx,value)
+}
+fn css_text(cx: &mut JsContext,t: JsValue,value: Option<JsValue>) -> JsResult<JsValue> {
+    let value = value.map(|v| cx.to_string(v)).transpose()?;
+    let value = with_host(cx,|vm,h| {
+        let (owner,text) = crate::cssom_js::decl_text(vm,h,t)?;
+        if let Some(s) = value { crate::cssom_js::write_decl_text(h,owner,&s); Ok(JsValue::UNDEFINED) }
+        else { Ok(vm.new_string(&serialize_css_text(&text))) }
+    })?;
+    mutated(cx,value)
+}
+
+#[path = "css_text_serialize.rs"] mod css_text;
+#[path = "elem_canvas_bindings.rs"] mod canvas_bindings;
+use canvas_bindings::canvas_attr_changed;
+pub(crate) use canvas_bindings::{install_canvas, upload_canvases};

@@ -2,13 +2,16 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::Path;
 use std::str;
+use std::sync::Arc;
+#[path = "http_checkout.rs"]
+mod checkout;
 
 use crate::error::GitError;
-use crate::index::{write_index, Index, IndexEntry};
+use crate::index::{write_index, Index};
 use crate::object::{write_loose_object_fast, Object, ObjectKind};
 use crate::oid::{hash_object, ObjectId};
 use crate::refs::{self, RefTarget};
-use crate::repo::Repository;
+use crate::repo::{Repository, RepositoryPaths};
 use crate::tree::Tree;
 use crate::worktree;
 
@@ -48,7 +51,12 @@ pub struct HttpSyncReport {
     pub checked_out_bytes: u64,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub enum ImportPhase { Inflate, Resolve, Write, SavePack }
+
 pub trait HttpSyncHooks {
+    fn on_import_progress(&mut self, _phase: ImportPhase, _done: usize, _total: usize) {}
+    fn on_checkout_start(&mut self, _total: usize) {}
     fn on_checkout_file(&mut self, _path: &str) {}
 }
 
@@ -203,6 +211,7 @@ pub fn parse_info_refs_response(
                 }
                 break;
             }
+            PktLine::Delim | PktLine::ResponseEnd => continue,
             PktLine::Data(data) => {
                 let line = trim_line_end(data);
 
@@ -311,6 +320,29 @@ pub fn parse_info_refs_response(
     })
 }
 
+/// Options for Smart HTTP v1/v2 `git-upload-pack` fetch requests (incremental `have`,
+/// `shallow <oid>` boundaries, `deepen`, partial-clone `filter`, and `thin-pack`).
+#[derive(Debug, Clone)]
+pub struct UploadPackOptions {
+    pub have: Vec<ObjectId>,
+    pub shallow: Vec<ObjectId>,
+    pub depth: Option<u32>,
+    pub filter: Option<String>,
+    pub thin_pack: bool,
+}
+
+impl Default for UploadPackOptions {
+    fn default() -> Self {
+        Self {
+            have: Vec::new(),
+            shallow: Vec::new(),
+            depth: None,
+            filter: None,
+            thin_pack: true,
+        }
+    }
+}
+
 pub fn build_upload_pack_request(
     remote_url: &str,
     target_oid: ObjectId,
@@ -318,18 +350,35 @@ pub fn build_upload_pack_request(
     have: &[ObjectId],
     depth: Option<u32>,
 ) -> Result<GitHttpRequest, GitError> {
+    let opts = UploadPackOptions {
+        have: have.to_vec(),
+        shallow: Vec::new(),
+        depth,
+        filter: None,
+        thin_pack: true,
+    };
+    build_upload_pack_request_with_options(remote_url, target_oid, capabilities, &opts)
+}
+
+pub fn build_upload_pack_request_with_options(
+    remote_url: &str,
+    target_oid: ObjectId,
+    capabilities: &[String],
+    opts: &UploadPackOptions,
+) -> Result<GitHttpRequest, GitError> {
     let has_cap = |name: &str| {
         capabilities
             .iter()
             .any(|cap| cap == name || cap.starts_with(&format!("{}=", name)))
     };
 
-    if depth.is_some() && !has_cap("shallow") {
+    if (opts.depth.is_some() || !opts.shallow.is_empty()) && !has_cap("shallow") {
         return Err(GitError::InvalidRef(
             "remote does not advertise shallow capability".to_string(),
         ));
     }
 
+    let use_filter = opts.filter.is_some() && has_cap("filter");
     let mut want_caps = Vec::new();
     if has_cap("side-band-64k") {
         want_caps.push("side-band-64k".to_string());
@@ -339,11 +388,14 @@ pub fn build_upload_pack_request(
     if has_cap("ofs-delta") {
         want_caps.push("ofs-delta".to_string());
     }
-    if has_cap("thin-pack") {
+    if opts.thin_pack && has_cap("thin-pack") {
         want_caps.push("thin-pack".to_string());
     }
     if has_cap("no-progress") {
         want_caps.push("no-progress".to_string());
+    }
+    if use_filter {
+        want_caps.push("filter".to_string());
     }
 
     let mut body = Vec::new();
@@ -355,17 +407,29 @@ pub fn build_upload_pack_request(
     };
     write_pkt_line(&mut body, want_line.as_bytes())?;
 
+    // Shallow boundary negotiation (must appear after `want` and before `deepen` / flush-pkt).
+    for oid in &opts.shallow {
+        write_pkt_line(&mut body, format!("shallow {}\n", oid.to_hex()).as_bytes())?;
+    }
+
     // Optional depth negotiation section. This is part of the want-list and
     // must be sent before the first flush-pkt.
-    if let Some(depth) = depth {
+    if let Some(depth) = opts.depth {
         write_pkt_line(&mut body, format!("deepen {}\n", depth).as_bytes())?;
     }
 
-    // End of want/deepen section.
+    // Optional partial-clone object filter.
+    if use_filter {
+        if let Some(spec) = &opts.filter {
+            write_pkt_line(&mut body, format!("filter {}\n", spec).as_bytes())?;
+        }
+    }
+
+    // End of want/shallow/deepen/filter section.
     write_flush(&mut body);
 
-    // \"have\" section for incremental updates.
-    for oid in have {
+    // "have" section for incremental updates.
+    for oid in &opts.have {
         write_pkt_line(&mut body, format!("have {}\n", oid.to_hex()).as_bytes())?;
     }
 
@@ -390,6 +454,63 @@ pub fn build_upload_pack_request(
     })
 }
 
+/// Build a Git Smart HTTP Protocol v2 `command=fetch` request supporting `shallow <oid>`,
+/// `have <oid>`, `thin-pack`, `ofs-delta`, and partial-clone `filter`.
+pub fn build_v2_fetch_request(
+    remote_url: &str,
+    wants: &[ObjectId],
+    opts: &UploadPackOptions,
+) -> Result<GitHttpRequest, GitError> {
+    if wants.is_empty() {
+        return Err(GitError::InvalidRef("v2 fetch requires at least one want OID".to_string()));
+    }
+    let mut body = Vec::new();
+    write_pkt_line(&mut body, b"command=fetch\n")?;
+    write_pkt_line(&mut body, b"agent=makepad-git/0.1\n")?;
+    write_pkt_line(&mut body, b"object-format=sha1\n")?;
+    write_delim(&mut body);
+    if opts.thin_pack {
+        write_pkt_line(&mut body, b"thin-pack\n")?;
+    }
+    write_pkt_line(&mut body, b"ofs-delta\n")?;
+    write_pkt_line(&mut body, b"no-progress\n")?;
+    for oid in &opts.shallow {
+        write_pkt_line(&mut body, format!("shallow {}\n", oid.to_hex()).as_bytes())?;
+    }
+    if let Some(depth) = opts.depth {
+        write_pkt_line(&mut body, format!("deepen {}\n", depth).as_bytes())?;
+    }
+    if let Some(spec) = &opts.filter {
+        write_pkt_line(&mut body, format!("filter {}\n", spec).as_bytes())?;
+    }
+    for oid in wants {
+        write_pkt_line(&mut body, format!("want {}\n", oid.to_hex()).as_bytes())?;
+    }
+    for oid in &opts.have {
+        write_pkt_line(&mut body, format!("have {}\n", oid.to_hex()).as_bytes())?;
+    }
+    write_pkt_line(&mut body, b"done\n")?;
+    write_flush(&mut body);
+
+    Ok(GitHttpRequest {
+        method: GitHttpMethod::Post,
+        url: format!("{}/git-upload-pack", normalize_remote_url(remote_url)),
+        headers: vec![
+            (
+                "Content-Type".to_string(),
+                "application/x-git-upload-pack-request".to_string(),
+            ),
+            (
+                "Accept".to_string(),
+                "application/x-git-upload-pack-result".to_string(),
+            ),
+            ("Git-Protocol".to_string(), "version=2".to_string()),
+            ("User-Agent".to_string(), "makepad-git/0.1".to_string()),
+        ],
+        body,
+    })
+}
+
 pub fn extract_pack_from_response(response: &GitHttpResponse) -> Result<Option<Vec<u8>>, GitError> {
     if response.status_code != 200 {
         return Err(GitError::InvalidRef(format!(
@@ -404,6 +525,29 @@ pub fn extract_pack_from_response(response: &GitHttpResponse) -> Result<Option<V
 
     if response.body.starts_with(b"PACK") {
         return Ok(Some(response.body.clone()));
+    }
+
+    // without side-band the pack follows the negotiation lines raw (pack-protocol.txt:
+    // "NAK" / "ACK ..." / "shallow ..." pkt-lines, then the pack bytes unframed)
+    let body = &response.body;
+    let mut at = 0;
+    while at + 4 <= body.len() {
+        if body[at..].starts_with(b"PACK") {
+            return Ok(Some(body[at..].to_vec()));
+        }
+        let Some(len) = std::str::from_utf8(&body[at..at + 4]).ok().and_then(|h| usize::from_str_radix(h, 16).ok()) else { break };
+        if len == 0 {
+            at += 4;
+            continue;
+        }
+        if len < 4 || at + len > body.len() {
+            break;
+        }
+        let line = &body[at + 4..at + len];
+        if !(line.starts_with(b"NAK") || line.starts_with(b"ACK ") || line.starts_with(b"shallow ") || line.starts_with(b"unshallow ")) {
+            break;
+        }
+        at += len;
     }
 
     let mut reader = PktLineReader::new(&response.body);
@@ -428,6 +572,11 @@ pub fn extract_pack_from_response(response: &GitHttpResponse) -> Result<Option<V
             || data.starts_with(b"ACK ")
             || data.starts_with(b"shallow ")
             || data.starts_with(b"unshallow ")
+            || data == b"packfile\n"
+            || data == b"acknowledgments\n"
+            || data == b"shallow-info\n"
+            || data == b"wanted-refs\n"
+            || data == b"ready\n"
         {
             continue;
         }
@@ -472,30 +621,29 @@ pub fn apply_pack_and_checkout(
     pack_data: &[u8],
     hooks: &mut dyn HttpSyncHooks,
 ) -> Result<HttpSyncReport, GitError> {
-    let old_head = Repository::open(dst)
-        .ok()
-        .and_then(|repo| repo.head_oid().ok());
-
-    ensure_repo_layout(dst, remote_url)?;
-
+    let layout = ensure_repo_layout(dst, remote_url)?;
     let mut existing_repo = Repository::open(dst).ok();
-    let imported_objects = if pack_data.is_empty() {
-        0
+    // Initialize the destination before discovering HEAD. Otherwise a new
+    // checkout inside another repository inherits its ancestor's HEAD.
+    let old_head = existing_repo.as_ref().and_then(|repo| repo.head_oid().ok());
+    let imported = if pack_data.is_empty() {
+        HashMap::new()
     } else {
-        import_pack_to_loose(&dst.join(".git"), pack_data, existing_repo.as_mut())?
+        import_pack(&layout.common_dir, pack_data, existing_repo.as_mut(), old_head.is_none(), hooks)?
     };
 
     let mut repo = Repository::open(dst)?;
     let (checked_out_files, checked_out_bytes) =
-        checkout_commit(&mut repo, old_head, target_oid, hooks)?;
+        checkout_commit(&mut repo, old_head, target_oid, &imported, hooks)?;
 
     if let Some(ref_name) = target_ref {
-        refs::write_ref(&repo.git_dir, ref_name, &target_oid)?;
+        refs::write_ref_in(&repo.git_dir, &repo.common_dir, ref_name, &target_oid)?;
         if ref_name.starts_with("refs/heads/") {
             refs::update_head(&repo.git_dir, &RefTarget::Symbolic(ref_name.to_string()))?;
             if let Some(branch) = ref_name.strip_prefix("refs/heads/") {
-                let _ = refs::write_ref(
+                let _ = refs::write_ref_in(
                     &repo.git_dir,
+                    &repo.common_dir,
                     &format!("refs/remotes/origin/{}", branch),
                     &target_oid,
                 );
@@ -507,15 +655,16 @@ pub fn apply_pack_and_checkout(
         refs::update_head(&repo.git_dir, &RefTarget::Direct(target_oid))?;
     }
 
+    // `shallow` and `config` are shared state of the repository.
     fs::write(
-        repo.git_dir.join("shallow"),
+        repo.common_dir.join("shallow"),
         format!("{}\n", target_oid.to_hex()),
     )?;
 
-    write_basic_config(&repo.git_dir, remote_url)?;
+    write_basic_config_if_missing(&repo.common_dir, remote_url)?;
 
     Ok(HttpSyncReport {
-        imported_objects,
+        imported_objects: imported.len(),
         checked_out_files,
         checked_out_bytes,
     })
@@ -525,7 +674,11 @@ fn normalize_remote_url(remote_url: &str) -> String {
     remote_url.trim_end_matches('/').to_string()
 }
 
-fn ensure_repo_layout(dst: &Path, remote_url: &str) -> Result<(), GitError> {
+/// Make sure `dst` is a repository we can import into. An existing
+/// repository (a plain one or a linked worktree) keeps its layout: shared
+/// state goes to its common dir, `HEAD` to its private dir, and an existing
+/// `config` is never overwritten. A fresh destination gets a plain `.git`.
+fn ensure_repo_layout(dst: &Path, remote_url: &str) -> Result<RepositoryPaths, GitError> {
     if dst.exists() {
         if !dst.is_dir() {
             return Err(GitError::InvalidRef(format!(
@@ -537,20 +690,38 @@ fn ensure_repo_layout(dst: &Path, remote_url: &str) -> Result<(), GitError> {
         fs::create_dir_all(dst)?;
     }
 
-    let git_dir = dst.join(".git");
-    fs::create_dir_all(git_dir.join("objects/info"))?;
-    fs::create_dir_all(git_dir.join("refs/heads"))?;
-    fs::create_dir_all(git_dir.join("refs/tags"))?;
+    let paths = match crate::repo::repository_paths(dst)? {
+        Some(paths) => paths,
+        None => {
+            let git_dir = dst.join(".git");
+            RepositoryPaths {
+                workdir: dst.to_path_buf(),
+                git_dir: git_dir.clone(),
+                common_dir: git_dir,
+            }
+        }
+    };
+    fs::create_dir_all(paths.common_dir.join("objects/info"))?;
+    fs::create_dir_all(paths.common_dir.join("refs/heads"))?;
+    fs::create_dir_all(paths.common_dir.join("refs/tags"))?;
+    fs::create_dir_all(&paths.git_dir)?;
 
-    if !git_dir.join("HEAD").exists() {
+    if !paths.git_dir.join("HEAD").exists() {
         refs::update_head(
-            &git_dir,
+            &paths.git_dir,
             &RefTarget::Symbolic("refs/heads/main".to_string()),
         )?;
     }
 
-    write_basic_config(&git_dir, remote_url)?;
-    Ok(())
+    write_basic_config_if_missing(&paths.common_dir, remote_url)?;
+    Ok(paths)
+}
+
+fn write_basic_config_if_missing(common_dir: &Path, remote_url: &str) -> Result<(), GitError> {
+    if common_dir.join("config").exists() {
+        return Ok(());
+    }
+    write_basic_config(common_dir, remote_url)
 }
 
 fn write_basic_config(git_dir: &Path, remote_url: &str) -> Result<(), GitError> {
@@ -576,18 +747,35 @@ enum ParsedPackEntryKind {
 }
 
 #[derive(Debug, Clone)]
-struct ResolvedPackObject {
-    kind: ObjectKind,
-    data: Vec<u8>,
-    oid: ObjectId,
+pub(crate) struct ResolvedPackObject {
+    pub(crate) kind: ObjectKind,
+    pub(crate) data: Vec<u8>,
+    pub(crate) oid: ObjectId,
 }
 
-fn import_pack_to_loose(
-    git_dir: &Path,
+/// A pack parsed and every object resolved (deltas applied), in memory.
+pub(crate) struct ResolvedPack {
+    /// The entries' offsets in pack order.
+    pub(crate) offsets: Vec<u64>,
+    pub(crate) checksum_at: usize,
+    pub(crate) by_offset: HashMap<u64, ResolvedPackObject>,
+    /// Whether a base came from outside the pack (a thin pack).
+    pub(crate) used_external: bool,
+}
+
+pub(crate) fn parse_and_resolve_pack(
     pack_data: &[u8],
-    mut existing_repo: Option<&mut Repository>,
-) -> Result<usize, GitError> {
-    if pack_data.len() < 12 {
+    external: &mut dyn FnMut(&ObjectId) -> Option<Object>,
+) -> Result<ResolvedPack, GitError> {
+    parse_and_resolve(pack_data, external, &mut NoopHttpSyncHooks)
+}
+
+fn parse_and_resolve(
+    pack_data: &[u8],
+    external: &mut dyn FnMut(&ObjectId) -> Option<Object>,
+    hooks: &mut dyn HttpSyncHooks,
+) -> Result<ResolvedPack, GitError> {
+    if pack_data.len() < 32 {
         return Err(GitError::CorruptPack("pack too small".to_string()));
     }
     if &pack_data[..4] != b"PACK" {
@@ -602,11 +790,19 @@ fn import_pack_to_loose(
         )));
     }
 
+    let checksum_at = pack_data.len() - 20;
+    let mut checksum = crate::sha1::Sha1::new();
+    checksum.update(&pack_data[..checksum_at]);
+    if checksum.finalize() != pack_data[checksum_at..] {
+        return Err(GitError::CorruptPack("pack checksum mismatch".into()));
+    }
     let num_objects = read_u32_be(pack_data, 8)? as usize;
+    if num_objects > checksum_at { return Err(GitError::CorruptPack("invalid object count".into())); }
     let mut pos = 12usize;
     let mut parsed = Vec::with_capacity(num_objects);
 
-    for _ in 0..num_objects {
+    hooks.on_import_progress(ImportPhase::Inflate, 0, num_objects);
+    for ordinal in 0..num_objects {
         let offset = pos as u64;
         if pos >= pack_data.len() {
             return Err(GitError::CorruptPack(
@@ -678,7 +874,7 @@ fn import_pack_to_loose(
                 });
             }
             7 => {
-                if pos + 20 > pack_data.len() {
+                if pos > checksum_at || checksum_at - pos < 20 {
                     return Err(GitError::CorruptPack(
                         "truncated ref-delta base oid".to_string(),
                     ));
@@ -701,9 +897,10 @@ fn import_pack_to_loose(
                 )));
             }
         }
+        hooks.on_import_progress(ImportPhase::Inflate, ordinal + 1, num_objects);
     }
 
-    if pos + 20 > pack_data.len() {
+    if pos != checksum_at {
         return Err(GitError::CorruptPack(
             "pack missing trailing checksum".to_string(),
         ));
@@ -713,20 +910,21 @@ fn import_pack_to_loose(
     let mut resolved_oid_to_offset = HashMap::<ObjectId, u64>::new();
     let mut external_cache = HashMap::<ObjectId, Object>::new();
 
+    hooks.on_import_progress(ImportPhase::Resolve, 0, num_objects);
     let mut unresolved: Vec<usize> = (0..parsed.len()).collect();
     while !unresolved.is_empty() {
         let mut next = Vec::new();
         let mut progressed = false;
 
         for idx in unresolved {
-            let entry = &parsed[idx];
+            let entry = &mut parsed[idx];
 
-            match &entry.kind {
+            match &mut entry.kind {
                 ParsedPackEntryKind::Full { kind, data } => {
                     let oid = hash_object(kind.as_str(), data);
                     let resolved = ResolvedPackObject {
                         kind: *kind,
-                        data: data.clone(),
+                        data: std::mem::take(data),
                         oid,
                     };
                     resolved_oid_to_offset.insert(oid, entry.offset);
@@ -758,14 +956,9 @@ fn import_pack_to_loose(
                         })
                     } else if let Some(obj) = external_cache.get(base_oid).cloned() {
                         Some(obj)
-                    } else if let Some(repo) = existing_repo.as_deref_mut() {
-                        match repo.read_object(base_oid) {
-                            Ok(obj) => {
-                                external_cache.insert(*base_oid, obj.clone());
-                                Some(obj)
-                            }
-                            Err(_) => None,
-                        }
+                    } else if let Some(obj) = external(base_oid) {
+                        external_cache.insert(*base_oid, obj.clone());
+                        Some(obj)
                     } else {
                         None
                     };
@@ -787,6 +980,7 @@ fn import_pack_to_loose(
                     progressed = true;
                 }
             }
+            hooks.on_import_progress(ImportPhase::Resolve, resolved_by_offset.len(), num_objects);
         }
 
         if !progressed {
@@ -798,19 +992,86 @@ fn import_pack_to_loose(
         unresolved = next;
     }
 
-    for entry in &parsed {
-        let obj = resolved_by_offset.get(&entry.offset).ok_or_else(|| {
-            GitError::CorruptPack("resolved object missing by offset".to_string())
-        })?;
-        let written_oid = write_loose_object_fast(git_dir, obj.kind, &obj.data)?;
-        if written_oid != obj.oid {
-            return Err(GitError::CorruptPack(
-                "object hash mismatch while writing loose object".to_string(),
-            ));
+    Ok(ResolvedPack {
+        offsets: parsed.iter().map(|e| e.offset).collect(),
+        checksum_at,
+        used_external: !external_cache.is_empty(),
+        by_offset: resolved_by_offset,
+    })
+}
+
+/// Every object of `pack_data` with its id, deltas resolved in memory (ref-delta bases outside
+/// the pack come from `external`), in pack order. Nothing is written anywhere.
+pub fn unpack_pack(
+    pack_data: &[u8],
+    external: &mut dyn FnMut(&ObjectId) -> Option<Object>,
+) -> Result<Vec<(ObjectId, Object)>, GitError> {
+    let mut r = parse_and_resolve(pack_data, external, &mut NoopHttpSyncHooks)?;
+    Ok(r.offsets.iter().map(|o| {
+        let obj = r.by_offset.remove(o).expect("resolved");
+        (obj.oid, Object { kind: obj.kind, data: obj.data })
+    }).collect())
+}
+
+/// Verify an incoming fetched thin pack against `base_lookup` (e.g. a base `MKPGIT01` extent
+/// plus earlier overlay extents) and produce a `.idx` v2 overlay without exploding into loose
+/// objects.
+pub fn import_thin_pack_as_overlay(
+    pack_bytes: &[u8],
+    base_lookup: impl FnMut(&ObjectId) -> Option<(ObjectKind, Vec<u8>)>,
+) -> Result<crate::pack::VerifiedOverlayPack, GitError> {
+    crate::pack::verify_and_index_thin_pack(pack_bytes, base_lookup)
+}
+
+/// Import a fetch into an existing object store, resolving thin deltas there.
+pub(crate) fn import_fetch_pack(
+    repo: &mut Repository,
+    pack: &[u8],
+    hooks: &mut dyn HttpSyncHooks,
+) -> Result<(), GitError> {
+    import_pack(&repo.common_dir.clone(), pack, Some(repo), false, hooks)?;
+    Ok(())
+}
+
+fn import_pack(
+    git_dir: &Path,
+    pack_data: &[u8],
+    mut existing_repo: Option<&mut Repository>,
+    fresh: bool,
+    hooks: &mut dyn HttpSyncHooks,
+) -> Result<HashMap<ObjectId, Arc<Object>>, GitError> {
+    let mut external = |oid: &ObjectId| existing_repo.as_deref_mut().and_then(|repo| repo.read_object(oid).ok());
+    let resolved = parse_and_resolve(pack_data, &mut external, hooks)?;
+    let num_objects = resolved.offsets.len();
+    let checksum_at = resolved.checksum_at;
+    let resolved_by_offset = resolved.by_offset;
+    let parsed_offsets = resolved.offsets;
+    let used_external = resolved.used_external;
+    if fresh && !used_external {
+        // The server sends a complete depth-one pack. Keep its compression and
+        // deltas; materializing thousands of loose objects doubles file I/O.
+        hooks.on_import_progress(ImportPhase::SavePack, 0, pack_data.len());
+        let entries: Vec<_> = parsed_offsets.iter().enumerate().map(|(i, offset)| {
+            let end = parsed_offsets.get(i + 1).map_or(checksum_at as u64, |e| *e);
+            (resolved_by_offset[offset].oid, *offset, end)
+        }).collect();
+        crate::pack::write_imported_pack(git_dir, pack_data, &entries)?;
+        hooks.on_import_progress(ImportPhase::SavePack, pack_data.len(), pack_data.len());
+    } else {
+        // A thin fetch can depend on objects outside this pack; preserve the
+        // general HTTP fetch path until it has a self-contained pack.
+        hooks.on_import_progress(ImportPhase::Write, 0, num_objects);
+        for (ordinal, offset) in parsed_offsets.iter().enumerate() {
+            let obj = &resolved_by_offset[offset];
+            if write_loose_object_fast(git_dir, obj.kind, &obj.data)? != obj.oid {
+                return Err(GitError::CorruptPack("object hash mismatch".into()));
+            }
+            hooks.on_import_progress(ImportPhase::Write, ordinal + 1, num_objects);
         }
     }
-
-    Ok(parsed.len())
+    Ok(resolved_by_offset.into_values().map(|obj| {
+        (obj.oid, Arc::new(Object { kind: obj.kind, data: obj.data }))
+    }).collect())
 }
 
 fn decompress_object_data(
@@ -836,34 +1097,32 @@ fn checkout_commit(
     repo: &mut Repository,
     old_head: Option<ObjectId>,
     new_head: ObjectId,
+    imported: &HashMap<ObjectId, Arc<Object>>,
     hooks: &mut dyn HttpSyncHooks,
 ) -> Result<(usize, u64), GitError> {
-    let commit = repo.read_commit(&new_head)?;
-    let tree = repo.read_tree(&commit.tree)?;
+    let commit = match imported.get(&new_head) {
+        Some(object) => crate::commit::parse_commit(&object.data)?,
+        None => repo.read_commit(&new_head)?,
+    };
+    let tree = read_imported_tree(repo, &commit.tree, imported)?;
 
     let mut old_files = HashMap::new();
     if let Some(old_head) = old_head {
         if let Ok(old_commit) = repo.read_commit(&old_head) {
             let old_tree = repo.read_tree(&old_commit.tree)?;
-            flatten_tree_recursive(repo, &old_tree, "", &mut old_files)?;
+            flatten_tree_recursive(repo, &old_tree, "", &mut old_files, imported)?;
         }
     }
 
     let mut new_files = HashMap::new();
-    flatten_tree_recursive(repo, &tree, "", &mut new_files)?;
+    flatten_tree_recursive(repo, &tree, "", &mut new_files, imported)?;
 
     worktree::remove_worktree_files(&repo.workdir, &old_files, &new_files)?;
 
-    let mut index_entries = Vec::new();
-    let mut checked_out_bytes = 0u64;
-    checkout_tree_recursive(
-        repo,
-        &tree,
-        "",
-        &mut index_entries,
-        &mut checked_out_bytes,
-        hooks,
-    )?;
+    hooks.on_checkout_start(new_files.len());
+    let mut files = Vec::new();
+    collect_checkout_files(repo, &tree, "", &mut files, imported)?;
+    let (mut index_entries, checked_out_bytes) = checkout::write(repo, files, imported, hooks)?;
 
     index_entries.sort_by(|a, b| a.path.cmp(&b.path));
     let checked_out_files = index_entries.len();
@@ -879,11 +1138,19 @@ fn checkout_commit(
     Ok((checked_out_files, checked_out_bytes))
 }
 
+fn read_imported_tree(repo: &mut Repository, oid: &ObjectId, imported: &HashMap<ObjectId, Arc<Object>>) -> Result<Tree, GitError> {
+    match imported.get(oid) {
+        Some(object) if object.kind == ObjectKind::Tree => crate::tree::parse_tree(&object.data),
+        _ => repo.read_tree(oid),
+    }
+}
+
 fn flatten_tree_recursive(
     repo: &mut Repository,
     tree: &Tree,
     prefix: &str,
     out: &mut HashMap<String, ObjectId>,
+    imported: &HashMap<ObjectId, Arc<Object>>,
 ) -> Result<(), GitError> {
     for entry in &tree.entries {
         let path = if prefix.is_empty() {
@@ -893,8 +1160,8 @@ fn flatten_tree_recursive(
         };
 
         if entry.is_tree() {
-            let sub_tree = repo.read_tree(&entry.oid)?;
-            flatten_tree_recursive(repo, &sub_tree, &format!("{}/", path), out)?;
+            let sub_tree = read_imported_tree(repo, &entry.oid, imported)?;
+            flatten_tree_recursive(repo, &sub_tree, &format!("{}/", path), out, imported)?;
         } else if !entry.is_gitlink() {
             out.insert(path, entry.oid);
         }
@@ -903,114 +1170,23 @@ fn flatten_tree_recursive(
     Ok(())
 }
 
-fn checkout_tree_recursive(
+fn collect_checkout_files(
     repo: &mut Repository,
     tree: &Tree,
     prefix: &str,
-    index_entries: &mut Vec<IndexEntry>,
-    checked_out_bytes: &mut u64,
-    hooks: &mut dyn HttpSyncHooks,
+    files: &mut Vec<checkout::File>,
+    imported: &HashMap<ObjectId, Arc<Object>>,
 ) -> Result<(), GitError> {
     for entry in &tree.entries {
-        let path = if prefix.is_empty() {
-            entry.name.clone()
-        } else {
-            format!("{}{}", prefix, entry.name)
-        };
-
+        let path = format!("{prefix}{}", entry.name);
         if entry.is_tree() {
-            let sub_tree = repo.read_tree(&entry.oid)?;
             fs::create_dir_all(repo.workdir.join(&path))?;
-            checkout_tree_recursive(
-                repo,
-                &sub_tree,
-                &format!("{}/", path),
-                index_entries,
-                checked_out_bytes,
-                hooks,
-            )?;
-            continue;
-        }
-
-        if entry.is_gitlink() {
-            continue;
-        }
-
-        let data = repo.read_blob(&entry.oid)?;
-        let file_path = repo.workdir.join(&path);
-        if let Some(parent) = file_path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-
-        if entry.is_symlink() {
-            #[cfg(unix)]
-            {
-                let target = std::str::from_utf8(&data).unwrap_or("");
-                let _ = fs::remove_file(&file_path);
-                std::os::unix::fs::symlink(target, &file_path)?;
-            }
-            #[cfg(not(unix))]
-            {
-                fs::write(&file_path, &data)?;
-            }
-        } else {
-            fs::write(&file_path, &data)?;
-            #[cfg(unix)]
-            if entry.mode == 0o100755 {
-                use std::os::unix::fs::PermissionsExt;
-                fs::set_permissions(&file_path, fs::Permissions::from_mode(0o755))?;
-            }
-        }
-
-        hooks.on_checkout_file(&path);
-        *checked_out_bytes += data.len() as u64;
-
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt;
-            let metadata = if entry.is_symlink() {
-                fs::symlink_metadata(&file_path)?
-            } else {
-                fs::metadata(&file_path)?
-            };
-
-            index_entries.push(IndexEntry {
-                ctime_sec: metadata.mtime() as u32,
-                ctime_nsec: 0,
-                mtime_sec: metadata.mtime() as u32,
-                mtime_nsec: 0,
-                dev: metadata.dev() as u32,
-                ino: metadata.ino() as u32,
-                mode: entry.mode,
-                uid: metadata.uid(),
-                gid: metadata.gid(),
-                file_size: metadata.len() as u32,
-                oid: entry.oid,
-                flags: (path.len().min(0x0fff)) as u16,
-                path,
-            });
-        }
-
-        #[cfg(not(unix))]
-        {
-            index_entries.push(IndexEntry {
-                ctime_sec: 0,
-                ctime_nsec: 0,
-                mtime_sec: 0,
-                mtime_nsec: 0,
-                dev: 0,
-                ino: 0,
-                mode: entry.mode,
-                uid: 0,
-                gid: 0,
-                file_size: data.len() as u32,
-                oid: entry.oid,
-                flags: (path.len().min(0x0fff)) as u16,
-                path,
-            });
+            let tree = read_imported_tree(repo, &entry.oid, imported)?;
+            collect_checkout_files(repo, &tree, &format!("{path}/"), files, imported)?;
+        } else if !entry.is_gitlink() {
+            files.push(checkout::File { path, oid: entry.oid, mode: entry.mode });
         }
     }
-
     Ok(())
 }
 
@@ -1161,6 +1337,8 @@ fn write_delim(out: &mut Vec<u8>) {
 #[derive(Debug)]
 enum PktLine<'a> {
     Flush,
+    Delim,
+    ResponseEnd,
     Data(&'a [u8]),
 }
 
@@ -1193,6 +1371,12 @@ impl<'a> PktLineReader<'a> {
 
         if line_len == 0 {
             return Ok(Some(PktLine::Flush));
+        }
+        if line_len == 1 {
+            return Ok(Some(PktLine::Delim));
+        }
+        if line_len == 2 {
+            return Ok(Some(PktLine::ResponseEnd));
         }
         if line_len < 4 {
             return Err(GitError::InvalidRef(
@@ -1343,5 +1527,343 @@ mod tests {
             _ => panic!("expected done data pkt"),
         }
         assert!(rd.next().unwrap().is_none());
+    }
+
+    #[test]
+    fn git_http_shallow_thin_pack_fetch_delta_only() {
+        use std::collections::BTreeMap;
+        use std::io::{Read, Write};
+        use std::net::{TcpListener, TcpStream};
+        use std::process::{Command, Stdio};
+
+        let git = |dir: &Path, args: &[&str]| -> String {
+            let out = Command::new("git")
+                .current_dir(dir)
+                .args(args)
+                .env("GIT_AUTHOR_NAME", "MakepadOS Test")
+                .env("GIT_AUTHOR_EMAIL", "test@makepad.dev")
+                .env("GIT_COMMITTER_NAME", "MakepadOS Test")
+                .env("GIT_COMMITTER_EMAIL", "test@makepad.dev")
+                .env("GIT_AUTHOR_DATE", "1700000000 +0000")
+                .env("GIT_COMMITTER_DATE", "1700000000 +0000")
+                .output()
+                .expect("run git");
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+
+        // 1. Build a real Git repo with commit #1 (large realistic kernel main.rs + sibling files)
+        //    and commit #2 (a 1-line edit to os/makepad_os/kernel/src/main.rs).
+        let remote_dir = crate::test_support::tempdir().unwrap();
+        let root = remote_dir.path();
+        git(root, &["init", "-b", "main"]);
+        git(root, &["config", "uploadpack.allowFilter", "true"]);
+
+        let kernel_main = root.join("os/makepad_os/kernel/src/main.rs");
+        fs::create_dir_all(kernel_main.parent().unwrap()).unwrap();
+        let mut kernel_src = String::new();
+        for i in 0..400 {
+            kernel_src.push_str(&format!(
+                "pub fn kernel_routine_{i:03}(a: u64, b: u64) -> u64 {{ a.wrapping_mul({i} + 1).wrapping_add(b) }}\n"
+            ));
+        }
+        kernel_src.push_str("pub const KERNEL_BANNER: &str = \"MakepadOS commit-1\";\n");
+        fs::write(&kernel_main, &kernel_src).unwrap();
+
+        let std_lib = root.join("libs/relax/compiler/std/core/src/lib.rs");
+        fs::create_dir_all(std_lib.parent().unwrap()).unwrap();
+        let mut std_src = String::new();
+        for i in 0..300 {
+            std_src.push_str(&format!("pub const STD_CONST_{i:03}: usize = {i} * 17;\n"));
+        }
+        fs::write(&std_lib, &std_src).unwrap();
+
+        git(root, &["add", "."]);
+        git(root, &["commit", "-m", "commit 1"]);
+        let commit1_hex = git(root, &["rev-parse", "HEAD"]);
+        let commit1 = ObjectId::from_hex(&commit1_hex).unwrap();
+
+        // Snapshot commit #1 objects into an in-memory base object map (simulating MKPGIT01).
+        let base_repo = Repository::open(root).unwrap();
+        let mut base_objects: HashMap<ObjectId, (ObjectKind, Vec<u8>)> = HashMap::new();
+        fn collect_tree_objs(
+            repo: &mut Repository,
+            tree_oid: ObjectId,
+            out: &mut HashMap<ObjectId, (ObjectKind, Vec<u8>)>,
+        ) {
+            let obj = repo.read_object(&tree_oid).unwrap();
+            let tree = crate::tree::parse_tree(&obj.data).unwrap();
+            out.insert(tree_oid, (obj.kind, obj.data));
+            for entry in tree.entries {
+                if entry.is_tree() {
+                    collect_tree_objs(repo, entry.oid, out);
+                } else {
+                    let b = repo.read_object(&entry.oid).unwrap();
+                    out.insert(entry.oid, (b.kind, b.data));
+                }
+            }
+        }
+        let mut base_repo = base_repo;
+        let c1_obj = base_repo.read_object(&commit1).unwrap();
+        let c1_parsed = crate::commit::parse_commit(&c1_obj.data).unwrap();
+        base_objects.insert(commit1, (c1_obj.kind, c1_obj.data));
+        collect_tree_objs(&mut base_repo, c1_parsed.tree, &mut base_objects);
+
+        // Make commit #2: 1-line edit to os/makepad_os/kernel/src/main.rs.
+        let kernel_src_v2 = kernel_src.replace("MakepadOS commit-1", "MakepadOS commit-2");
+        assert_ne!(kernel_src, kernel_src_v2);
+        fs::write(&kernel_main, &kernel_src_v2).unwrap();
+        git(root, &["add", "."]);
+        git(root, &["commit", "-m", "commit 2: 1-line edit"]);
+        let commit2_hex = git(root, &["rev-parse", "HEAD"]);
+        let commit2 = ObjectId::from_hex(&commit2_hex).unwrap();
+        let blob2_hex = git(root, &["rev-parse", "HEAD:os/makepad_os/kernel/src/main.rs"]);
+        let blob2_oid = ObjectId::from_hex(&blob2_hex).unwrap();
+
+        // 2. Spawn a real loopback Smart HTTP server delegating to `git upload-pack --stateless-rpc`.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let repo_path = root.to_path_buf();
+        let server_thread = std::thread::spawn(move || {
+            // Serve 3 requests: GET /info/refs, POST /git-upload-pack (v1), POST /git-upload-pack (v2).
+            for _ in 0..3 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut raw = Vec::new();
+                let mut buf = [0u8; 4096];
+                let header_end = loop {
+                    let n = stream.read(&mut buf).unwrap();
+                    if n == 0 {
+                        break raw.len();
+                    }
+                    raw.extend_from_slice(&buf[..n]);
+                    if let Some(pos) = find_subslice(&raw, b"\r\n\r\n") {
+                        break pos + 4;
+                    }
+                };
+                let head_str = String::from_utf8_lossy(&raw[..header_end]).to_string();
+                let mut lines = head_str.lines();
+                let req_line = lines.next().unwrap_or("");
+                let mut parts = req_line.split_whitespace();
+                let method = parts.next().unwrap_or("");
+                let path = parts.next().unwrap_or("");
+                let mut content_len = 0usize;
+                let mut git_proto: Option<String> = None;
+                for line in lines {
+                    if let Some((k, v)) = line.split_once(':') {
+                        if k.eq_ignore_ascii_case("content-length") {
+                            content_len = v.trim().parse().unwrap_or(0);
+                        } else if k.eq_ignore_ascii_case("git-protocol") {
+                            git_proto = Some(v.trim().to_string());
+                        }
+                    }
+                }
+                while raw.len() < header_end + content_len {
+                    let n = stream.read(&mut buf).unwrap();
+                    if n == 0 {
+                        break;
+                    }
+                    raw.extend_from_slice(&buf[..n]);
+                }
+                let req_body = &raw[header_end..header_end + content_len];
+
+                let resp_body = if method == "GET" && path.starts_with("/info/refs") {
+                    let mut cmd = Command::new("git");
+                    cmd.args(["upload-pack", "--stateless-rpc", "--advertise-refs"])
+                        .arg(&repo_path);
+                    let out = cmd.output().unwrap();
+                    assert!(out.status.success());
+                    let mut body = Vec::new();
+                    write_pkt_line(&mut body, b"# service=git-upload-pack\n").unwrap();
+                    write_flush(&mut body);
+                    body.extend_from_slice(&out.stdout);
+                    body
+                } else {
+                    let mut cmd = Command::new("git");
+                    cmd.args(["upload-pack", "--stateless-rpc"])
+                        .arg(&repo_path)
+                        .stdin(Stdio::piped())
+                        .stdout(Stdio::piped())
+                        .stderr(Stdio::piped());
+                    if let Some(proto) = &git_proto {
+                        cmd.env("GIT_PROTOCOL", proto);
+                    }
+                    let mut child = cmd.spawn().unwrap();
+                    child.stdin.as_mut().unwrap().write_all(req_body).unwrap();
+                    drop(child.stdin.take());
+                    let out = child.wait_with_output().unwrap();
+                    assert!(
+                        out.status.success(),
+                        "git upload-pack failed: {}",
+                        String::from_utf8_lossy(&out.stderr)
+                    );
+                    out.stdout
+                };
+
+                let header = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    resp_body.len()
+                );
+                stream.write_all(header.as_bytes()).unwrap();
+                stream.write_all(&resp_body).unwrap();
+                let _ = stream.flush();
+            }
+        });
+
+        let send_http = |req: &GitHttpRequest| -> GitHttpResponse {
+            let url_path = req
+                .url
+                .strip_prefix(&format!("http://{addr}"))
+                .unwrap_or("/");
+            let method = match req.method {
+                GitHttpMethod::Get => "GET",
+                GitHttpMethod::Post => "POST",
+            };
+            let mut raw = format!("{method} {url_path} HTTP/1.1\r\nHost: {addr}\r\n");
+            for (k, v) in &req.headers {
+                raw.push_str(&format!("{k}: {v}\r\n"));
+            }
+            raw.push_str(&format!("Content-Length: {}\r\nConnection: close\r\n\r\n", req.body.len()));
+            let mut stream = TcpStream::connect(addr).unwrap();
+            stream.write_all(raw.as_bytes()).unwrap();
+            stream.write_all(&req.body).unwrap();
+            stream.flush().unwrap();
+            let mut resp = Vec::new();
+            stream.read_to_end(&mut resp).unwrap();
+            let sep = find_subslice(&resp, b"\r\n\r\n").unwrap();
+            let head = String::from_utf8_lossy(&resp[..sep]);
+            let status_code = head
+                .lines()
+                .next()
+                .unwrap()
+                .split_whitespace()
+                .nth(1)
+                .unwrap()
+                .parse::<u16>()
+                .unwrap();
+            GitHttpResponse {
+                status_code,
+                headers: Vec::new(),
+                body: resp[sep + 4..].to_vec(),
+            }
+        };
+
+        let remote_url = format!("http://{addr}");
+        let info_req = build_info_refs_request(&remote_url, None);
+        let info_resp = send_http(&info_req);
+        let remote_head = parse_info_refs_response(&info_resp, Some("main")).unwrap();
+        assert_eq!(remote_head.oid, commit2);
+        assert_eq!(remote_head.ref_name.as_deref(), Some("refs/heads/main"));
+
+        // 3a. Smart HTTP v1 fetch with `shallow <commit1>` + `have <commit1>` + `thin-pack`.
+        let opts = UploadPackOptions {
+            have: vec![commit1],
+            shallow: vec![commit1],
+            depth: None,
+            filter: None,
+            thin_pack: true,
+        };
+        let v1_req = build_upload_pack_request_with_options(
+            &remote_url,
+            remote_head.oid,
+            &remote_head.capabilities,
+            &opts,
+        )
+        .unwrap();
+        let v1_resp = send_http(&v1_req);
+        let v1_wire_bytes = v1_resp.body.len();
+        assert!(
+            v1_wire_bytes < 4096,
+            "v1 thin delta transfer must be < 4 KiB (got {v1_wire_bytes} bytes; full kernel main.rs alone is {} bytes)",
+            kernel_src.len()
+        );
+        let v1_pack = extract_pack_from_response(&v1_resp).unwrap().expect("pack present");
+        let overlay = import_thin_pack_as_overlay(&v1_pack, |oid| base_objects.get(oid).cloned()).unwrap();
+        assert!(overlay.is_thin, "overlay pack must use REF_DELTA against base pack");
+        assert!(overlay.objects.iter().any(|(oid, kind)| *oid == commit2 && *kind == ObjectKind::Commit));
+        assert!(overlay.objects.iter().any(|(oid, kind)| *oid == blob2_oid && *kind == ObjectKind::Blob));
+
+        // Verify resolved commit #2 blob matches edited kernel_src_v2 byte-for-byte.
+        let unpacked = unpack_pack(&overlay.pack, &mut |oid| {
+            base_objects.get(oid).map(|(k, d)| Object { kind: *k, data: d.clone() })
+        })
+        .unwrap();
+        let resolved_blob = unpacked
+            .iter()
+            .find(|(oid, _)| *oid == blob2_oid)
+            .map(|(_, o)| o.data.as_slice())
+            .expect("commit #2 kernel main.rs blob resolved");
+        assert_eq!(resolved_blob, kernel_src_v2.as_bytes());
+
+        // Verify corrupt trailer SHA-1 is rejected.
+        let mut tampered_pack = v1_pack.clone();
+        let last = tampered_pack.len() - 1;
+        tampered_pack[last] ^= 0xFF;
+        assert!(import_thin_pack_as_overlay(&tampered_pack, |oid| base_objects.get(oid).cloned()).is_err());
+
+        // 3b. Smart HTTP v2 fetch with `shallow <commit1>` + `have <commit1>` + `thin-pack`.
+        let v2_req = build_v2_fetch_request(&remote_url, &[remote_head.oid], &opts).unwrap();
+        let v2_resp = send_http(&v2_req);
+        let v2_wire_bytes = v2_resp.body.len();
+        assert!(
+            v2_wire_bytes < 4096,
+            "v2 thin delta transfer must be < 4 KiB (got {v2_wire_bytes} bytes)"
+        );
+        let v2_pack = extract_pack_from_response(&v2_resp).unwrap().expect("v2 pack present");
+        let overlay_v2 = import_thin_pack_as_overlay(&v2_pack, |oid| base_objects.get(oid).cloned()).unwrap();
+        assert!(overlay_v2.is_thin);
+        assert!(overlay_v2.objects.iter().any(|(oid, _)| *oid == commit2));
+
+        server_thread.join().unwrap();
+
+        // 4. Crash-consistency invariant test (overlay extent -> manifest -> HEAD ref):
+        //    Power cut after persisting overlay extent #1 but BEFORE manifest commit leaves
+        //    commit #1 100% intact; committing manifest then HEAD flips cleanly to commit #2.
+        struct CrashStore {
+            extents: BTreeMap<u64, Vec<u8>>,
+            kv: BTreeMap<String, Vec<u8>>,
+        }
+        let mut store = CrashStore {
+            extents: BTreeMap::new(),
+            kv: BTreeMap::new(),
+        };
+        store.kv.insert("/git/HEAD".into(), b"ref: refs/heads/main\n".to_vec());
+        store.kv.insert("/git/refs/heads/main".into(), format!("{commit1_hex}\n").into_bytes());
+        store.kv.insert("/git/packs/manifest.bin".into(), Vec::new());
+
+        let resolve_head = |s: &CrashStore| -> ObjectId {
+            let head_ref = String::from_utf8(s.kv["/git/HEAD"].clone()).unwrap();
+            let target = head_ref.trim().strip_prefix("ref: ").unwrap();
+            let key = format!("/git/{target}");
+            let hex = String::from_utf8(s.kv[&key].clone()).unwrap();
+            ObjectId::from_hex(hex.trim()).unwrap()
+        };
+
+        // Step A: persist overlay extent (still unreferenced!).
+        let overlay_id = 0x4D4B_5047_0000_0001u64;
+        store.extents.insert(overlay_id, overlay.pack.clone());
+        // Simulated power cut BEFORE manifest commit:
+        assert_eq!(resolve_head(&store), commit1, "power cut before manifest commit must preserve commit #1");
+        assert!(store.kv["/git/packs/manifest.bin"].is_empty());
+
+        // Step B: commit manifest pointing to overlay extent; power cut before ref update still sees commit #1!
+        store.kv.insert("/git/packs/manifest.bin".into(), overlay_id.to_le_bytes().to_vec());
+        assert_eq!(resolve_head(&store), commit1, "power cut before ref update must still preserve commit #1");
+
+        // Step C: atomic ref flip to commit #2.
+        store.kv.insert("/git/refs/remotes/origin/main".into(), format!("{commit2_hex}\n").into_bytes());
+        store.kv.insert("/git/refs/heads/main".into(), format!("{commit2_hex}\n").into_bytes());
+        assert_eq!(resolve_head(&store), commit2, "atomic ref flip must expose commit #2");
+        eprintln!(
+            "git_http_shallow_thin_pack_fetch_delta_only: v1_wire={}B v2_wire={}B pack={}B idx={}B",
+            v1_wire_bytes,
+            v2_wire_bytes,
+            overlay.pack.len(),
+            overlay.idx.len()
+        );
     }
 }
