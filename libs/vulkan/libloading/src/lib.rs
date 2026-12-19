@@ -41,11 +41,15 @@
 )]
 #![cfg_attr(libloading_docs, feature(doc_cfg))]
 
+#[cfg(windows)]
+extern crate makepad_windows_sys;
+
 pub mod changelog;
 mod error;
 pub mod os;
 #[cfg(any(unix, windows, libloading_docs))]
 mod safe;
+#[cfg(any(unix, windows, libloading_docs))]
 mod util;
 
 pub use self::error::Error;

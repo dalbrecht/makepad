@@ -1,4 +1,5 @@
-use crate::array::*;
+use relax_api::relax_api;
+use crate::base64;
 use crate::heap::*;
 use crate::makepad_live_id::*;
 use crate::native::*;
@@ -7,10 +8,18 @@ use crate::*;
 use ::std::borrow::Borrow;
 use ::std::sync::Arc;
 
+#[relax_api(handle, clone, run)]
 #[derive(Clone, Default, PartialEq, Eq, Hash)]
 pub struct ScriptRcString(pub Arc<String>);
 
+#[relax_api(run)]
 impl ScriptRcString {
+    #[relax_api(run)]
+    pub fn as_str(&self) -> &str { self.0.as_str() }
+
+    #[relax_api(run)]
+    pub fn from_str(value: &str) -> Self { Self(Arc::new(value.to_owned())) }
+
     pub fn new(str: String) -> Self {
         Self(Arc::new(str))
     }
@@ -28,6 +37,7 @@ impl Borrow<String> for ScriptRcString {
     }
 }
 
+#[relax_api(plain, run)]
 #[derive(Default)]
 pub struct StringTag(u64);
 
@@ -56,6 +66,7 @@ impl StringTag {
     }
 }
 
+#[relax_api(handle, run)]
 #[derive(Default)]
 pub struct ScriptStringData {
     pub tag: StringTag,
@@ -147,6 +158,20 @@ impl ScriptStringData {
             },
         );
 
+        // `to_upper()` / `to_lower()`: the string in Unicode upper or
+        // lower case.
+        for (name, upper) in [(id_lut!(to_upper), true), (id_lut!(to_lower), false)] {
+            native.add_type_method(heap, ScriptValueType::REDUX_STRING, name, script_args_def!(), move |vm, args| {
+                let sself = script_value!(vm, args.self);
+                if let Some(s) = vm.bx.heap.string_mut_self_with(sself, |heap, sself| {
+                    heap.new_string_from_str(&if upper { sself.to_uppercase() } else { sself.to_lowercase() })
+                }) {
+                    return s.into();
+                }
+                script_err_unexpected!(vm.bx.threads.cur_ref().trap, "to_upper / to_lower called on non-string value")
+            });
+        }
+
         native.add_type_method(
             heap,
             ScriptValueType::REDUX_STRING,
@@ -232,6 +257,7 @@ impl ScriptStringData {
                     let result = vm.bx.heap.string_mut_self_with(sself, |heap, sself| {
                         regex_split(heap, sself, re_ptr)
                     });
+                    if vm.bx.heap.allocation_error_pending { return NIL; }
                     if let Some(arr) = result {
                         return arr.into();
                     }
@@ -245,22 +271,17 @@ impl ScriptStringData {
                 if let Some(Some(s)) = vm.bx.heap.string_mut_self_with(sself, |heap, sself| {
                     heap.string_mut_self_with(pat, |heap, pat| {
                         let array = heap.new_array();
-                        heap.array_mut_mut_self_with(array, |heap, storage| {
-                            if let ScriptArrayStorage::ScriptValue(_) = storage {
-                            } else {
-                                *storage = ScriptArrayStorage::ScriptValue(Default::default());
-                            }
-                            if let ScriptArrayStorage::ScriptValue(vec) = storage {
-                                vec.clear();
-                                for s in sself.split(pat) {
-                                    vec.push_back(heap.new_string_from_str(s));
-                                }
-                            }
-                        });
-                        array
+                        if heap.allocation_error_pending { return NIL; }
+                        for value in sself.split(pat) {
+                            let value = heap.new_string_from_str(value);
+                            if heap.allocation_error_pending { return NIL; }
+                            heap.array_push_unchecked(array, value);
+                            if heap.allocation_error_pending { return NIL; }
+                        }
+                        array.into()
                     })
                 }) {
-                    return s.into();
+                    return s;
                 }
 
                 script_err_unexpected!(
@@ -340,6 +361,7 @@ impl ScriptStringData {
                         let result = vm.bx.heap.string_mut_self_with(sself, |heap, s| {
                             regex_match_all_strings(heap, s, re_ptr)
                         });
+                        if vm.bx.heap.allocation_error_pending { return NIL; }
                         if let Some(arr) = result {
                             return arr.into();
                         }
@@ -361,13 +383,17 @@ impl ScriptStringData {
                     heap.string_mut_self_with(pat, |heap, pat| {
                         if let Some(idx) = sself.find(pat) {
                             let obj = heap.new_with_proto(NIL);
+                            if heap.allocation_error_pending { return NIL; }
                             let value_sv = heap.new_string_from_str(pat);
+                            if heap.allocation_error_pending { return NIL; }
                             heap.set_value_def(obj, id!(value).into(), value_sv);
+                            if heap.allocation_error_pending { return NIL; }
                             heap.set_value_def(
                                 obj,
                                 id!(index).into(),
                                 ScriptValue::from_f64(idx as f64),
                             );
+                            if heap.allocation_error_pending { return NIL; }
                             obj.into()
                         } else {
                             NIL
@@ -400,6 +426,7 @@ impl ScriptStringData {
                     let result = vm.bx.heap.string_mut_self_with(sself, |heap, s| {
                         regex_match_all_detail(heap, s, re_ptr, num_captures)
                     });
+                    if vm.bx.heap.allocation_error_pending { return NIL; }
                     if let Some(arr) = result {
                         return arr.into();
                     }
@@ -425,21 +452,12 @@ impl ScriptStringData {
 
                 // Regex path
                 if let Some(re_ptr) = pat.as_regex() {
-                    // Get the replacement string
-                    let rep_str = if let Some(r) = vm.bx.heap.string_with(rep, |_, s| s.to_string())
-                    {
-                        r
-                    } else {
-                        return script_err_type_mismatch!(
-                            vm.bx.threads.cur_ref().trap,
-                            "replace: replacement must be a string"
-                        );
-                    };
-
-                    let result = vm.bx.heap.string_mut_self_with(sself, |heap, s| {
-                        regex_replace(heap, s, re_ptr, &rep_str)
+                    let result = vm.bx.heap.string_mut_self_with(sself, |heap, input| {
+                        heap.string_mut_self_with(rep, |heap, replacement| {
+                            regex_replace(heap, input, re_ptr, replacement)
+                        })
                     });
-                    if let Some(val) = result {
+                    if let Some(Some(val)) = result {
                         return val;
                     }
                     return script_err_unexpected!(
@@ -452,7 +470,7 @@ impl ScriptStringData {
                 if let Some(Some(result)) = vm.bx.heap.string_mut_self_with(sself, |heap, sself| {
                     heap.string_mut_self_with(pat, |heap, pat| {
                         heap.string_mut_self_with(rep, |heap, rep| {
-                            heap.new_string_from_str(&sself.replacen(pat, rep, 1))
+                            replace_first(heap, sself, pat, rep)
                         })
                     })
                 }) {
@@ -476,8 +494,10 @@ impl ScriptStringData {
             |vm, args| {
                 let sself = script_value!(vm, args.self);
                 if let Some(s) = vm.bx.heap.string_mut_self_with(sself, |heap, sself| {
-                    let decoded = percent_decode(sself);
-                    heap.new_string_from_str(&decoded)
+                    let len = percent_decode_len(sself);
+                    heap.new_string_with_preflight(len, "URL-decoding a string", |_heap, out| {
+                        percent_decode_into(sself, out);
+                    })
                 }) {
                     return s.into();
                 }
@@ -497,8 +517,10 @@ impl ScriptStringData {
             |vm, args| {
                 let sself = script_value!(vm, args.self);
                 if let Some(s) = vm.bx.heap.string_mut_self_with(sself, |heap, sself| {
-                    let encoded = percent_encode(sself);
-                    heap.new_string_from_str(&encoded)
+                    let len = percent_encode_len(sself);
+                    heap.new_string_with_preflight(len, "URL-encoding a string", |_heap, out| {
+                        percent_encode_into(sself, out);
+                    })
                 }) {
                     return s.into();
                 }
@@ -508,11 +530,63 @@ impl ScriptStringData {
                 )
             },
         );
+
+        // str.decode_base64() -> U8 byte array, or nil if not valid base64 (standard alphabet,
+        // padding optional, ASCII whitespace skipped, i.e. WHATWG forgiving-base64 like JS atob)
+        native.add_type_method(
+            heap,
+            ScriptValueType::REDUX_STRING,
+            id!(decode_base64),
+            script_args_def!(),
+            |vm, args| {
+                let sself = script_value!(vm, args.self);
+                if let Some(v) = vm.bx.heap.string_mut_self_with(sself, |heap, sself| {
+                    let Some(len) = base64::decoded_len(sself) else {
+                        return NIL;
+                    };
+                    heap.new_array_u8_with_preflight(len, "decoding base64", |out| {
+                        base64::decode_into(sself, out);
+                    })
+                    .into()
+                }) {
+                    return v;
+                }
+                script_err_unexpected!(
+                    vm.bx.threads.cur_ref().trap,
+                    "decode_base64 called on non-string value"
+                )
+            },
+        );
     }
 }
 
-fn percent_decode(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
+fn percent_decode_len(input: &str) -> usize {
+    let mut len = 0usize;
+    let bytes = input.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
+                len = len
+                    .checked_add(((hi << 4 | lo) as char).len_utf8())
+                    .unwrap_or(usize::MAX);
+                i += 3;
+                continue;
+            }
+        } else if bytes[i] == b'+' {
+            len = len.checked_add(1).unwrap_or(usize::MAX);
+            i += 1;
+            continue;
+        }
+        len = len
+            .checked_add((bytes[i] as char).len_utf8())
+            .unwrap_or(usize::MAX);
+        i += 1;
+    }
+    len
+}
+
+fn percent_decode_into(input: &str, out: &mut String) {
     let bytes = input.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
@@ -530,7 +604,6 @@ fn percent_decode(input: &str) -> String {
         out.push(bytes[i] as char);
         i += 1;
     }
-    out
 }
 
 fn hex_val(b: u8) -> Option<u8> {
@@ -542,8 +615,17 @@ fn hex_val(b: u8) -> Option<u8> {
     }
 }
 
-fn percent_encode(input: &str) -> String {
-    let mut out = String::with_capacity(input.len() * 3);
+fn percent_encode_len(input: &str) -> usize {
+    input.bytes().fold(0usize, |len, byte| {
+        let additional = match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => 1,
+            _ => 3,
+        };
+        len.checked_add(additional).unwrap_or(usize::MAX)
+    })
+}
+
+fn percent_encode_into(input: &str, out: &mut String) {
     for b in input.bytes() {
         match b {
             b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
@@ -556,20 +638,55 @@ fn percent_encode(input: &str) -> String {
             }
         }
     }
-    out
+}
+
+fn replace_first(
+    heap: &mut ScriptHeap,
+    input: &str,
+    pattern: &str,
+    replacement: &str,
+) -> ScriptValue {
+    let Some(start) = input.find(pattern) else {
+        return heap.new_string_from_str(input);
+    };
+    let tail = start
+        .checked_add(pattern.len())
+        .filter(|end| *end <= input.len())
+        .unwrap_or(input.len());
+    let len = start
+        .checked_add(replacement.len())
+        .and_then(|len| len.checked_add(input.len() - tail))
+        .unwrap_or(usize::MAX);
+    heap.new_string_with_preflight(len, "replacing string contents", |_heap, out| {
+        out.push_str(&input[..start]);
+        out.push_str(replacement);
+        out.push_str(&input[tail..]);
+    })
 }
 
 // ---- Regex helper functions ----
 
+/// Charge the scratch space for the start/end offsets of every capture, including group zero.
+pub(crate) fn charge_regex_slots(heap: &mut ScriptHeap, captures: usize, operation: &'static str) -> Option<usize> {
+    let slots = captures.checked_add(1).and_then(|n| n.checked_mul(2));
+    let Some((slots, bytes)) = slots.and_then(|n| n.checked_mul(size_of::<Option<usize>>()).map(|bytes| (n, bytes))) else {
+        heap.refuse_memory("out of memory while running a regex", NoTrap);
+        return None;
+    };
+    heap.charge_allocation(bytes, operation).then_some(slots)
+}
+
 /// Find all non-overlapping matches and return their byte ranges
 fn regex_find_all(
-    heap: &ScriptHeap,
+    heap: &mut ScriptHeap,
     input: &str,
     re_ptr: ScriptRegex,
     num_captures: usize,
 ) -> Vec<(usize, usize, Vec<Option<(usize, usize)>>)> {
     let mut results = Vec::new();
-    let num_slots = (num_captures + 1) * 2;
+    let Some(num_slots) = charge_regex_slots(heap, num_captures, "allocating regex capture slots") else {
+        return results;
+    };
     let mut slots = vec![None; num_slots];
     let mut search_from = 0;
 
@@ -591,6 +708,16 @@ fn regex_find_all(
         let match_start = search_from + slots[0].unwrap_or(0);
         let match_end = search_from + slots[1].unwrap_or(0);
 
+        let match_bytes = std::mem::size_of::<(usize, usize, Vec<Option<(usize, usize)>>)>()
+            .checked_add(
+                num_captures
+                    .checked_mul(std::mem::size_of::<Option<(usize, usize)>>())
+                    .unwrap_or(usize::MAX),
+            )
+            .unwrap_or(usize::MAX);
+        if !heap.charge_allocation(match_bytes, "collecting regex matches") {
+            break;
+        }
         let mut caps = Vec::new();
         for i in 1..=num_captures {
             let s = slots.get(i * 2).copied().flatten();
@@ -625,26 +752,32 @@ fn next_char_boundary(s: &str, pos: usize) -> usize {
 fn regex_split(heap: &mut ScriptHeap, input: &str, re_ptr: ScriptRegex) -> ScriptArray {
     let num_captures = heap.regex(re_ptr).map(|r| r.num_captures).unwrap_or(0);
     let matches = regex_find_all(heap, input, re_ptr, num_captures);
+    if heap.allocation_error_pending { return heap.allocation_poison_array; }
 
     let array = heap.new_array();
-    heap.array_mut_mut_self_with(array, |heap, storage| {
-        *storage = ScriptArrayStorage::ScriptValue(Default::default());
-        if let ScriptArrayStorage::ScriptValue(vec) = storage {
-            let mut last_end = 0;
-            for (start, end, caps) in &matches {
-                vec.push_back(heap.new_string_from_str(&input[last_end..*start]));
-                // JS behavior: include capture groups in split result
-                for cap in caps {
-                    match cap {
-                        Some((s, e)) => vec.push_back(heap.new_string_from_str(&input[*s..*e])),
-                        None => vec.push_back(NIL),
-                    }
-                }
-                last_end = *end;
-            }
-            vec.push_back(heap.new_string_from_str(&input[last_end..]));
+    if heap.allocation_error_pending { return heap.allocation_poison_array; }
+    let mut last_end = 0;
+    for (start, end, caps) in &matches {
+        let value = heap.new_string_from_str(&input[last_end..*start]);
+        if heap.allocation_error_pending { return heap.allocation_poison_array; }
+        heap.array_push_unchecked(array, value);
+        if heap.allocation_error_pending { return heap.allocation_poison_array; }
+        // JS behavior: include capture groups in split result
+        for cap in caps {
+            let value = match cap {
+                Some((s, e)) => heap.new_string_from_str(&input[*s..*e]),
+                None => NIL,
+            };
+            if heap.allocation_error_pending { return heap.allocation_poison_array; }
+            heap.array_push_unchecked(array, value);
+            if heap.allocation_error_pending { return heap.allocation_poison_array; }
         }
-    });
+        last_end = *end;
+    }
+    let value = heap.new_string_from_str(&input[last_end..]);
+    if heap.allocation_error_pending { return heap.allocation_poison_array; }
+    heap.array_push_unchecked(array, value);
+    if heap.allocation_error_pending { return heap.allocation_poison_array; }
     array
 }
 
@@ -652,17 +785,57 @@ fn regex_split(heap: &mut ScriptHeap, input: &str, re_ptr: ScriptRegex) -> Scrip
 fn regex_match_all_strings(heap: &mut ScriptHeap, input: &str, re_ptr: ScriptRegex) -> ScriptArray {
     let num_captures = heap.regex(re_ptr).map(|r| r.num_captures).unwrap_or(0);
     let matches = regex_find_all(heap, input, re_ptr, num_captures);
+    if heap.allocation_error_pending { return heap.allocation_poison_array; }
 
     let array = heap.new_array();
-    heap.array_mut_mut_self_with(array, |heap, storage| {
-        *storage = ScriptArrayStorage::ScriptValue(Default::default());
-        if let ScriptArrayStorage::ScriptValue(vec) = storage {
-            for (start, end, _) in &matches {
-                vec.push_back(heap.new_string_from_str(&input[*start..*end]));
-            }
-        }
-    });
+    if heap.allocation_error_pending { return heap.allocation_poison_array; }
+    for (start, end, _) in &matches {
+        let value = heap.new_string_from_str(&input[*start..*end]);
+        if heap.allocation_error_pending { return heap.allocation_poison_array; }
+        heap.array_push_unchecked(array, value);
+        if heap.allocation_error_pending { return heap.allocation_poison_array; }
+    }
     array
+}
+
+/// Build the same match object for string methods and regex.exec, using the caller's trap.
+fn regex_match_object(
+    heap: &mut ScriptHeap,
+    input: &str,
+    start: usize,
+    end: usize,
+    groups: impl Iterator<Item = Option<(usize, usize)>>,
+    trap: ScriptTrap,
+) -> ScriptValue {
+    let obj = heap.new_with_proto(NIL);
+    if heap.allocation_error_pending { return NIL; }
+    let value = heap.new_string_from_str(&input[start..end]);
+    if heap.allocation_error_pending { return NIL; }
+    heap.set_value(obj, id!(value).into(), value, trap);
+    if heap.allocation_error_pending { return NIL; }
+    heap.set_value(obj, id!(index).into(), ScriptValue::from_f64(start as f64), trap);
+    if heap.allocation_error_pending { return NIL; }
+
+    let captures = heap.new_array();
+    if heap.allocation_error_pending { return NIL; }
+    heap.array_push_unchecked(captures, value);
+    if heap.allocation_error_pending { return NIL; }
+    for group in groups {
+        let capture = group.map_or(NIL, |(s, e)| heap.new_string_from_str(&input[s..e]));
+        if heap.allocation_error_pending { return NIL; }
+        heap.array_push_unchecked(captures, capture);
+        if heap.allocation_error_pending { return NIL; }
+    }
+    heap.set_value(obj, id!(captures).into(), captures.into(), trap);
+    if heap.allocation_error_pending { return NIL; }
+    obj.into()
+}
+
+pub(crate) fn regex_match_from_slots(
+    heap: &mut ScriptHeap, input: &str, slots: &[Option<usize>], trap: ScriptTrap,
+) -> ScriptValue {
+    let groups = slots[2..].chunks_exact(2).map(|pair| pair[0].zip(pair[1]));
+    regex_match_object(heap, input, slots[0].unwrap_or(0), slots[1].unwrap_or(0), groups, trap)
 }
 
 /// Execute regex and return first match as a script object
@@ -672,50 +845,13 @@ fn regex_exec_first(
     re_ptr: ScriptRegex,
     num_captures: usize,
 ) -> ScriptValue {
-    let num_slots = (num_captures + 1) * 2;
+    let Some(num_slots) = charge_regex_slots(heap, num_captures, "running a regex") else { return NIL };
     let mut slots = vec![None; num_slots];
-
-    let matched = if let Some(re) = heap.regex(re_ptr) {
-        re.inner.run(input, &mut slots)
+    if heap.regex(re_ptr).is_some_and(|re| re.inner.run(input, &mut slots)) {
+        regex_match_from_slots(heap, input, &slots, NoTrap)
     } else {
-        return NIL;
-    };
-
-    if !matched {
-        return NIL;
+        NIL
     }
-
-    let match_start = slots[0].unwrap_or(0);
-    let match_end = slots[1].unwrap_or(0);
-    let value = &input[match_start..match_end];
-
-    let obj = heap.new_with_proto(NIL);
-    let value_sv = heap.new_string_from_str(value);
-    heap.set_value_def(obj, id!(value).into(), value_sv);
-    heap.set_value_def(
-        obj,
-        id!(index).into(),
-        ScriptValue::from_f64(match_start as f64),
-    );
-
-    // Build captures array
-    let captures = heap.new_array();
-    heap.array_mut_mut_self_with(captures, |heap, storage| {
-        *storage = ScriptArrayStorage::ScriptValue(Default::default());
-        if let ScriptArrayStorage::ScriptValue(vec) = storage {
-            vec.push_back(heap.new_string_from_str(value));
-            for i in 1..=num_captures {
-                let s = slots.get(i * 2).copied().flatten();
-                let e = slots.get(i * 2 + 1).copied().flatten();
-                match (s, e) {
-                    (Some(s), Some(e)) => vec.push_back(heap.new_string_from_str(&input[s..e])),
-                    _ => vec.push_back(NIL),
-                }
-            }
-        }
-    });
-    heap.set_value_def(obj, id!(captures).into(), captures.into());
-    obj.into()
 }
 
 /// Return array of all match detail objects
@@ -726,38 +862,15 @@ fn regex_match_all_detail(
     num_captures: usize,
 ) -> ScriptArray {
     let matches = regex_find_all(heap, input, re_ptr, num_captures);
-
+    if heap.allocation_error_pending { return heap.allocation_poison_array; }
     let array = heap.new_array();
-    heap.array_mut_mut_self_with(array, |heap, storage| {
-        *storage = ScriptArrayStorage::ScriptValue(Default::default());
-        if let ScriptArrayStorage::ScriptValue(vec) = storage {
-            for (start, end, caps) in &matches {
-                let value = &input[*start..*end];
-                let obj = heap.new_with_proto(NIL);
-                let value_sv = heap.new_string_from_str(value);
-                heap.set_value_def(obj, id!(value).into(), value_sv);
-                heap.set_value_def(obj, id!(index).into(), ScriptValue::from_f64(*start as f64));
-
-                let cap_arr = heap.new_array();
-                heap.array_mut_mut_self_with(cap_arr, |heap, cap_storage| {
-                    *cap_storage = ScriptArrayStorage::ScriptValue(Default::default());
-                    if let ScriptArrayStorage::ScriptValue(cap_vec) = cap_storage {
-                        cap_vec.push_back(heap.new_string_from_str(value));
-                        for cap in caps {
-                            match cap {
-                                Some((s, e)) => {
-                                    cap_vec.push_back(heap.new_string_from_str(&input[*s..*e]))
-                                }
-                                None => cap_vec.push_back(NIL),
-                            }
-                        }
-                    }
-                });
-                heap.set_value_def(obj, id!(captures).into(), cap_arr.into());
-                vec.push_back(obj.into());
-            }
-        }
-    });
+    if heap.allocation_error_pending { return heap.allocation_poison_array; }
+    for (start, end, groups) in matches {
+        let obj = regex_match_object(heap, input, start, end, groups.into_iter(), NoTrap);
+        if heap.allocation_error_pending { return heap.allocation_poison_array; }
+        heap.array_push_unchecked(array, obj);
+        if heap.allocation_error_pending { return heap.allocation_poison_array; }
+    }
     array
 }
 
@@ -772,23 +885,31 @@ fn regex_replace(
     let is_global = heap.regex(re_ptr).map(|r| r.flags.global).unwrap_or(false);
     let num_captures = heap.regex(re_ptr).map(|r| r.num_captures).unwrap_or(0);
 
-    let matches = if is_global {
-        regex_find_all(heap, input, re_ptr, num_captures)
-    } else {
-        // Just get the first match
-        let all = regex_find_all(heap, input, re_ptr, num_captures);
-        if all.is_empty() {
-            vec![]
-        } else {
-            vec![all.into_iter().next().unwrap()]
-        }
-    };
+    let mut matches = regex_find_all(heap, input, re_ptr, num_captures);
+    if heap.allocation_error_pending { return NIL; }
+    if !is_global { matches.truncate(1); }
 
     if matches.is_empty() {
         return heap.new_string_from_str(input);
     }
 
-    heap.new_string_with(|_heap, out| {
+    let mut len = 0usize;
+    let mut last_end = 0;
+    for (start, end, caps) in &matches {
+        len = len
+            .checked_add(start.saturating_sub(last_end))
+            .and_then(|len| {
+                replacement_expanded_len(replacement, &input[*start..*end], input, caps)
+                    .and_then(|replacement_len| len.checked_add(replacement_len))
+            })
+            .unwrap_or(usize::MAX);
+        last_end = *end;
+    }
+    len = len
+        .checked_add(input.len().saturating_sub(last_end))
+        .unwrap_or(usize::MAX);
+
+    heap.new_string_with_preflight(len, "replacing regex matches", |_heap, out| {
         let mut last_end = 0;
         for (start, end, caps) in &matches {
             out.push_str(&input[last_end..*start]);
@@ -797,6 +918,54 @@ fn regex_replace(
         }
         out.push_str(&input[last_end..]);
     })
+}
+
+fn replacement_expanded_len(
+    replacement: &str,
+    matched: &str,
+    input: &str,
+    caps: &[Option<(usize, usize)>],
+) -> Option<usize> {
+    let bytes = replacement.as_bytes();
+    let mut len = 0usize;
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'$' && i + 1 < bytes.len() {
+            match bytes[i + 1] {
+                b'$' => {
+                    len = len.checked_add(1)?;
+                    i += 2;
+                }
+                b'&' => {
+                    len = len.checked_add(matched.len())?;
+                    i += 2;
+                }
+                b'0'..=b'9' => {
+                    let start = i + 1;
+                    let mut end = start + 1;
+                    while end < bytes.len() && bytes[end].is_ascii_digit() {
+                        end += 1;
+                    }
+                    let num: usize = replacement[start..end].parse().unwrap_or(0);
+                    if num >= 1 && num <= caps.len() {
+                        if let Some((start, end)) = caps[num - 1] {
+                            len = len.checked_add(input[start..end].len())?;
+                        }
+                    }
+                    i = end;
+                }
+                _ => {
+                    len = len.checked_add(1)?;
+                    i += 1;
+                }
+            }
+        } else {
+            let ch = replacement[i..].chars().next()?;
+            len = len.checked_add(ch.len_utf8())?;
+            i += ch.len_utf8();
+        }
+    }
+    Some(len)
 }
 
 /// Expand replacement string patterns ($&, $1, $$, etc.)

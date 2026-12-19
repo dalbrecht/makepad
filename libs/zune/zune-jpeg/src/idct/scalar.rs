@@ -27,14 +27,18 @@ fn wm(a: i32, b: i32) -> i32 {
     a.wrapping_mul(b)
 }
 
+/// A block with only its DC coefficient: eight rows of one value, `stride` apart. As in the other
+/// IDCTs, a row past the end of `out_vector` (a block that a corrupt picture's MCU layout puts
+/// beyond its plane) is dropped.
 #[inline]
-pub fn idct_int_1x1(in_vector: &mut [i32; 64], mut out_vector: &mut [i16], stride: usize) {
+pub fn idct_int_1x1(in_vector: &mut [i32; 64], out_vector: &mut [i16], stride: usize) {
     let coeff = ((wa(wa(in_vector[0], 4), 1024) >> 3).clamp(0, 255)) as i16;
 
-    out_vector[..8].fill(coeff);
-    for _ in 0..7 {
-        out_vector = &mut out_vector[stride..];
-        out_vector[..8].fill(coeff);
+    for row in 0..8 {
+        let start = row * stride;
+        if let Some(out) = out_vector.get_mut(start..start + 8) {
+            out.fill(coeff);
+        }
     }
 }
 
@@ -155,9 +159,12 @@ pub fn idct_int(in_vector: &mut [i32; 64], out_vector: &mut [i16], stride: usize
         t1 = wa(t1, wa(p2, p4));
         t0 = wa(t0, wa(p1, p3));
 
+        // to prevent some bad images from crashing
+        let mut tmp = [0; 8];
+
         let out: &mut [i16; 8] = out_vector
             .get_mut(pos..pos + 8)
-            .unwrap()
+            .unwrap_or(&mut tmp)
             .try_into()
             .unwrap();
 
@@ -266,9 +273,12 @@ pub fn idct4x4(in_vector: &mut [i32; 64], out_vector: &mut [i16], stride: usize)
         let t1 = wa(p2, wm(i1, -1597));
         let t0 = wa(p1, wm(i3, -8034));
 
+        // to prevent some bad images from crashing
+        let mut tmp = [0; 8];
+
         let out: &mut [i16; 8] = out_vector
             .get_mut(pos..pos + 8)
-            .unwrap()
+            .unwrap_or(&mut tmp)
             .try_into()
             .unwrap();
 
@@ -280,7 +290,7 @@ pub fn idct4x4(in_vector: &mut [i32; 64], out_vector: &mut [i16], stride: usize)
             clamp(ws(x3, t0) >> 17),
             clamp(ws(x2, t1) >> 17),
             clamp(ws(x1, t2) >> 17),
-            clamp(ws(x0, t3) >> 17),
+            clamp(ws(x0, t3) >> 17)
         ]);
 
         pos += stride;
