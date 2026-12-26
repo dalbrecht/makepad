@@ -562,13 +562,14 @@ fn prepare(
         },
     });
     let family = layouter.get_or_load_font_family(key.family);
-    let bundled = family.bundled_fonts();
+    let bundled = family.as_ref().map(|family| family.bundled_fonts()).unwrap_or(&[]);
+    let family_fonts_empty = family.as_ref().map(|family| family.fonts().is_empty()).unwrap_or(true);
     let mut result = Publication {
         #[cfg(all(target_arch = "wasm32", test))]
         shaped_on: std::thread::current().id(),
         width: (laidout.size_in_lpxs.width * scale) as f64,
         missing_glyphs: laidout.has_missing_glyph
-            || (family.fonts().is_empty() && key.text.chars().any(|ch| !ch.is_whitespace() && !ch.is_control())),
+            || (family_fonts_empty && key.text.chars().any(|ch| !ch.is_whitespace() && !ch.is_control())),
         used_bundled_fallback: laidout.rows.iter().flat_map(|r| &r.glyphs).any(|g| bundled.iter().any(|f| f.id() == g.font.id())),
         glyphs: Vec::new(),
     };
@@ -752,6 +753,7 @@ mod native_tests {
 
     fn new_draw_text(cx: &mut Cx, system: bool) -> DrawText {
         if system { assert!(cx.set_font_set(FontSet::System)); }
+        cx.init_script_vm();
         cx.with_vm(|vm| { crate::script_mod(vm); DrawText::script_new_with_default(vm) })
     }
 
@@ -836,6 +838,7 @@ mod native_tests {
     #[test]
     fn a_bundled_emoji_face_a_family_holds_alone_stays_behind_the_os_faces() {
         let mut cx = Cx::new(Box::new(|_, _| {}));
+        cx.init_script_vm();
         assert!(cx.set_font_set(FontSet::System));
         cx.use_closed_task_pool();
         let draw_text = cx.with_vm(|vm| {
@@ -855,7 +858,7 @@ mod native_tests {
         let keycap = draw_text.layout(&mut cx, 0.0, 0.0, None, false, Default::default(), "#\u{20E3}");
         let fonts = cx.get_global::<Rc<RefCell<Fonts>>>().clone();
         let id = draw_text.text_style.font_family_id();
-        let family = fonts.borrow_mut().get_or_load_font_family(id);
+        let family = fonts.borrow_mut().get_or_load_font_family(id).expect("test font family should load");
         assert_eq!((family.fonts().len(), family.bundled_fonts().len(), family.is_bold()), (1, 1, false));
         let glyphs = &keycap.rows[0].glyphs;
         assert!(glyphs.len() == 1 && glyphs[0].id != 0 && glyphs[0].font.id() == family.fonts()[0].id(), "{glyphs:?}");

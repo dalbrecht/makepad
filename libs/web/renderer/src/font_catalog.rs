@@ -208,7 +208,10 @@ impl FontCatalog {
         let script = ids.map(|id| {
             let mut fonts = fonts.borrow_mut();
             if !fonts.is_font_family_known(id) { return Arc::<[ScriptFallback]>::default() }
-            let family = fonts.get_or_load_font_family(id);
+            let Some(family) = fonts.get_or_load_font_family(id) else {
+                drop(fonts);
+                return Arc::<[ScriptFallback]>::default();
+            };
             drop(fonts);
             family.fonts().iter().skip(1).filter_map(|font| {
                 if let Some(face) = known.get(&font.id()) { return Some(face.clone()) }

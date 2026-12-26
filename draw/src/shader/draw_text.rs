@@ -3073,6 +3073,7 @@ mod tests {
         use crate::makepad_platform::{hal_font_wire::kind, makepad_hal::{info_flags, HalInfo}, DrawPass};
         for flags in [0, info_flags::PREFER_SDF_TEXT] {
             let mut cx = Cx::new(Box::new(|_, _| {}));
+            cx.init_script_vm();
             cx.hal_attach_session(HalInfo { flags, ..Default::default() });
             let mut draw = cx.with_vm(|vm| DrawText::script_new(vm));
             let resources = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../widgets/resources");
@@ -3127,6 +3128,7 @@ mod tests {
         use crate::makepad_platform::{script::res::crate_resource_abs_path, FontSet};
         for set in [FontSet::Latin, FontSet::System, FontSet::International] {
             let mut cx = Cx::new(Box::new(|_, _| {}));
+            cx.init_script_vm();
             assert!(cx.set_font_set(set));
             cx.with_vm(|vm| {
                 vm.register_crate_manifest("makepad_widgets", concat!(env!("CARGO_MANIFEST_DIR"), "/../widgets"));
@@ -3511,6 +3513,7 @@ mod lazy_policy_tests {
     #[test]
     fn latin_text_lays_out_alike_and_opens_no_lazy_face() {
         let mut cx = Cx::new(Box::new(|_, _| {}));
+        cx.init_script_vm();
         let mut draw = cx.with_vm(|vm| DrawText::script_new(vm));
         let texts = ["Hello, world 0123", "Ça déjà vu — naïve façade, Ærøskøbing «€»"];
         draw.text_style.font_family = international(FontRole::Regular, false);
@@ -3551,6 +3554,7 @@ mod lazy_policy_tests {
     #[test]
     fn cjk_and_emoji_draw_from_the_eager_faces_on_first_and_second_layout() {
         let mut cx = Cx::new(Box::new(|_, _| {}));
+        cx.init_script_vm();
         let mut draw = cx.with_vm(|vm| DrawText::script_new(vm));
         let regular = international(FontRole::Regular, false);
         let bold = international(FontRole::Bold, false);
@@ -3603,6 +3607,7 @@ mod lazy_policy_tests {
     #[test]
     fn an_uncovered_symbol_opens_its_lazy_face_once() {
         let mut cx = Cx::new(Box::new(|_, _| {}));
+        cx.init_script_vm();
         let mut draw = cx.with_vm(|vm| DrawText::script_new(vm));
         draw.text_style.font_family = international(FontRole::Regular, false);
         let id = draw.text_style.font_family_id();
@@ -3633,6 +3638,7 @@ mod lazy_policy_tests {
     #[test]
     fn a_missing_or_damaged_lazy_face_degrades_once() {
         let mut cx = Cx::new(Box::new(|_, _| {}));
+        cx.init_script_vm();
         let mut draw = cx.with_vm(|vm| DrawText::script_new(vm));
         let plex = &FontSet::International.policy().regular.members[0];
         let missing = FontMemberDef { resource_path: resource("NoSuchFace.ttf"), id: "missing".into(), lazy: Some(LazyFontFamily::Cjk), ..Default::default() };

@@ -324,7 +324,9 @@ impl Dependencies {
             let mut style = fonts.get_or_insert_with(|| crate::WebFonts::new(cx)).style_for(cx, &spec);
             style.font_family = style.font_family.with_prepended_fonts(ids);
             style.ensure_fonts_loaded(cx);
-            let family = cx.get_global::<Rc<RefCell<Fonts>>>().borrow_mut().get_or_load_font_family(style.font_family_id());
+            let Some(family) = cx.get_global::<Rc<RefCell<Fonts>>>().borrow_mut().get_or_load_font_family(style.font_family_id()) else {
+                continue;
+            };
             // SoftwareFonts tries the most recently registered face first.
             for face in family.fonts().iter().rev() {
                 assets.faces.push((name.clone(), face.data().clone()));

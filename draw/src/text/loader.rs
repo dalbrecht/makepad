@@ -233,9 +233,8 @@ impl Loader {
                 .collect();
             fonts.splice(at..at, system);
         }
-        if fonts.is_empty() {
-            return None;
-        }
+        // A defined family with no loadable faces yet still exists: system
+        // fallback asks the OS for its first face at the regular weight.
         Some(FontFamily::new(
             id,
             self.shaper.clone(),
@@ -620,11 +619,11 @@ mod tests {
             font_ids: Vec::new(), expected_member_count: 1, diagnostics: Default::default(), after_system_fallbacks: 0,
         });
         assert!(loader.is_font_family_loading(family_id));
-        assert!(loader.get_or_load_font_family(family_id).fonts().is_empty());
+        assert!(loader.get_or_load_font_family(family_id).map(|family| family.fonts().is_empty()).unwrap_or(true));
         assert!(loader.set_font_family_definition(family_id, FontFamilyDefinition {
             font_ids: Vec::new(), expected_member_count: 0, diagnostics: Default::default(), after_system_fallbacks: 0,
         }));
         assert!(!loader.is_font_family_loading(family_id));
-        assert_eq!(loader.get_or_load_font_family(family_id).fonts().iter().map(|f| f.id()).collect::<Vec<_>>(), [fallback_id]);
+        assert_eq!(loader.get_or_load_font_family(family_id).expect("test font family should load").fonts().iter().map(|f| f.id()).collect::<Vec<_>>(), [fallback_id]);
     }
 }
