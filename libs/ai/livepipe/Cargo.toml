@@ -1,0 +1,18 @@
+[package]
+name = "makepad-livepipe"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "A live picture pipe to the ai-hub fleet: camera or still in, per-frame results back"
+
+[dependencies]
+makepad-widgets-core = { path = "../../../widgets/core" }
+makepad-video = { package = "makepad-platform-video", path = "../../../platform/video" }
+makepad-ai-hub = { path = "../hub", default-features = false }
+makepad-network = { path = "../../../platform/network" }
+makepad-strict-json = { path = "../../strict_json" }
+makepad-zune-jpeg = { path = "../../zune/zune-jpeg" }
+makepad-zune-core = { path = "../../zune/zune-core" }
+jpeg-encoder = { path = "../../jpeg-encoder" }
+makepad-base64 = { path = "../../base64" }
+

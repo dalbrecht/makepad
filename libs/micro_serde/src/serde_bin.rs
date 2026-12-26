@@ -38,6 +38,16 @@ pub struct DeBinErr {
     pub s: usize,
 }
 
+impl DeBinErr {
+    /// A failed read of `l` bytes at offset `o` of a buffer of `s` bytes.
+    /// Cold and out of line: every inlined read shares this one allocation.
+    #[cold]
+    #[inline(never)]
+    pub fn new(msg: &str, o: usize, l: usize, s: usize) -> Self {
+        Self { msg: msg.to_string(), o, l, s }
+    }
+}
+
 impl std::fmt::Display for DeBinErr {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "Error deserializing {} ", self.msg)?;
@@ -66,12 +76,7 @@ macro_rules! impl_ser_de_bin_for {
             fn de_bin(o: &mut usize, d: &[u8]) -> Result<$ty, DeBinErr> {
                 let l = std::mem::size_of::<$ty>();
                 if *o + l > d.len() {
-                    return Err(DeBinErr {
-                        o: *o,
-                        l,
-                        s: d.len(),
-                        msg: format!("{}", stringify!($ty)),
-                    });
+                    return Err(DeBinErr::new(stringify!($ty), *o, l, d.len()));
                 }
                 let ret = $ty::from_le_bytes(d[*o..*o + l].try_into().unwrap());
                 *o += l;
@@ -100,12 +105,7 @@ impl DeBin for usize {
     fn de_bin(o: &mut usize, d: &[u8]) -> Result<usize, DeBinErr> {
         let l = std::mem::size_of::<u64>();
         if *o + l > d.len() {
-            return Err(DeBinErr {
-                o: *o,
-                l,
-                s: d.len(),
-                msg: "usize".to_string(),
-            });
+            return Err(DeBinErr::new("usize", *o, l, d.len()));
         }
         let ret = u64::from_le_bytes(d[*o..*o + l].try_into().unwrap()) as usize;
         *o += l;
@@ -128,12 +128,7 @@ impl DeBin for LiveId {
 impl DeBin for u8 {
     fn de_bin(o: &mut usize, d: &[u8]) -> Result<u8, DeBinErr> {
         if *o + 1 > d.len() {
-            return Err(DeBinErr {
-                o: *o,
-                l: 1,
-                s: d.len(),
-                msg: "u8".to_string(),
-            });
+            return Err(DeBinErr::new("u8", *o, 1, d.len()));
         }
         let m = d[*o];
         *o += 1;
@@ -150,12 +145,7 @@ impl SerBin for u8 {
 impl DeBin for i8 {
     fn de_bin(o: &mut usize, d: &[u8]) -> Result<i8, DeBinErr> {
         if *o + 1 > d.len() {
-            return Err(DeBinErr {
-                o: *o,
-                l: 1,
-                s: d.len(),
-                msg: "u8".to_string(),
-            });
+            return Err(DeBinErr::new("u8", *o, 1, d.len()));
         }
         let m = d[*o];
         *o += 1;
@@ -178,12 +168,7 @@ impl SerBin for bool {
 impl DeBin for bool {
     fn de_bin(o: &mut usize, d: &[u8]) -> Result<bool, DeBinErr> {
         if *o + 1 > d.len() {
-            return Err(DeBinErr {
-                o: *o,
-                l: 1,
-                s: d.len(),
-                msg: "bool".to_string(),
-            });
+            return Err(DeBinErr::new("bool", *o, 1, d.len()));
         }
         let m = d[*o];
         *o += 1;
@@ -206,18 +191,18 @@ impl SerBin for String {
 impl DeBin for String {
     fn de_bin(o: &mut usize, d: &[u8]) -> Result<String, DeBinErr> {
         let len: u64 = DeBin::de_bin(o, d)?;
-        if *o + (len as usize) > d.len() {
-            return Err(DeBinErr {
-                o: *o,
-                l: 1,
-                s: d.len(),
-                msg: "String".to_string(),
-            });
-        }
-        let r = std::str::from_utf8(&d[*o..(*o + (len as usize))])
-            .unwrap()
+        // Untrusted input: `len` is attacker-controlled, so the end offset is
+        // computed with checked arithmetic (it wraps in release otherwise) and
+        // invalid UTF-8 returns an error instead of panicking.
+        let end = usize::try_from(len)
+            .ok()
+            .and_then(|len| o.checked_add(len))
+            .filter(|end| *end <= d.len())
+            .ok_or_else(|| DeBinErr::new("String", *o, 1, d.len()))?;
+        let r = std::str::from_utf8(&d[*o..end])
+            .map_err(|_| DeBinErr::new("String is not valid utf8", *o, end - *o, d.len()))?
             .to_string();
-        *o += len as usize;
+        *o = end;
         Ok(r)
     }
 }
@@ -235,14 +220,37 @@ where
     }
 }
 
+/// Iteration ceiling for vectors whose elements serialize to nothing: their
+/// count is unbounded by the buffer, so only an absolute cap terminates a
+/// hostile length.
+const DE_BIN_MAX_ZERO_SIZED_LEN: u64 = 1 << 20;
+
 impl<T> DeBin for Vec<T>
 where
     T: DeBin,
 {
     fn de_bin(o: &mut usize, d: &[u8]) -> Result<Vec<T>, DeBinErr> {
         let len: u64 = DeBin::de_bin(o, d)?;
-        let mut out = Vec::new();
-        for _ in 0..len {
+        if len == 0 {
+            return Ok(Vec::new());
+        }
+        // Untrusted input: `len` is attacker-controlled, so never size the
+        // allocation from it, and reject counts the buffer cannot back. Every
+        // element that consumes at least one byte puts the true ceiling at the
+        // remaining byte count; measure the first element to tell that case
+        // apart from zero-sized ones.
+        let mut out = Vec::with_capacity((len as usize).min(1024));
+        let start = *o;
+        out.push(DeBin::de_bin(o, d)?);
+        let max_len = if *o == start {
+            DE_BIN_MAX_ZERO_SIZED_LEN
+        } else {
+            (d.len() - start) as u64
+        };
+        if len > max_len {
+            return Err(DeBinErr::new("Vec length exceeds buffer", start, 1, d.len()));
+        }
+        for _ in 1..len {
             out.push(DeBin::de_bin(o, d)?)
         }
         Ok(out)
@@ -270,12 +278,7 @@ where
 {
     fn de_bin(o: &mut usize, d: &[u8]) -> Result<Option<T>, DeBinErr> {
         if *o + 1 > d.len() {
-            return Err(DeBinErr {
-                o: *o,
-                l: 1,
-                s: d.len(),
-                msg: "Option<T>".to_string(),
-            });
+            return Err(DeBinErr::new("Option<T>", *o, 1, d.len()));
         }
         let m = d[*o];
         *o += 1;
@@ -283,12 +286,7 @@ where
             0 => None,
             1 => Some(DeBin::de_bin(o, d)?),
             _ => {
-                return Err(DeBinErr {
-                    o: *o,
-                    l: 0,
-                    s: d.len(),
-                    msg: "Option<T>".to_string(),
-                })
+                return Err(DeBinErr::new("Option<T>", *o, 0, d.len()))
             }
         })
     }
@@ -320,12 +318,7 @@ where
 {
     fn de_bin(o: &mut usize, d: &[u8]) -> Result<Self, DeBinErr> {
         if *o + 1 > d.len() {
-            return Err(DeBinErr {
-                o: *o,
-                l: 1,
-                s: d.len(),
-                msg: "Result<T, E>".to_string(),
-            });
+            return Err(DeBinErr::new("Result<T, E>", *o, 1, d.len()));
         }
         let m = d[*o];
         *o += 1;
@@ -333,12 +326,7 @@ where
             0 => Ok(T::de_bin(o, d)?),
             1 => Err(E::de_bin(o, d)?),
             _ => {
-                return Err(DeBinErr {
-                    o: *o,
-                    l: 0,
-                    s: d.len(),
-                    msg: "Result<T, E>".to_string(),
-                })
+                return Err(DeBinErr::new("Result<T, E>", *o, 0, d.len()))
             }
         })
     }
@@ -352,6 +340,15 @@ where
         for item in self {
             item.ser_bin(s);
         }
+    }
+}
+
+impl<T, const N: usize> SerBin for [T; N]
+where
+    T: SerBin,
+{
+    fn ser_bin(&self, s: &mut Vec<u8>) {
+        self.as_slice().ser_bin(s)
     }
 }
 
@@ -643,4 +640,110 @@ pub fn utf8_char_width(b: u8) -> usize {
     ];
 
     UTF8_CHAR_WIDTH[b as usize] as usize
+}
+
+#[cfg(test)]
+mod hostile_input_tests {
+    use crate::*;
+
+    /// `d` is a length prefix of `len` with no payload behind it.
+    fn only_len(len: u64) -> Vec<u8> {
+        len.to_le_bytes().to_vec()
+    }
+
+    #[test]
+    fn string_rejects_invalid_utf8_instead_of_panicking() {
+        let mut d = only_len(2);
+        d.extend_from_slice(&[0xff, 0xfe]);
+        let mut o = 0;
+        assert!(String::de_bin(&mut o, &d).is_err());
+    }
+
+    #[test]
+    fn string_rejects_length_beyond_buffer_without_overflowing() {
+        for len in [4u64, u64::MAX, u64::MAX - 8, 1 << 40] {
+            let d = only_len(len);
+            let mut o = 0;
+            assert!(String::de_bin(&mut o, &d).is_err(), "len {len}");
+        }
+    }
+
+    #[test]
+    fn string_roundtrips_valid_utf8() {
+        let mut s = Vec::new();
+        "hällo".to_string().ser_bin(&mut s);
+        let mut o = 0;
+        assert_eq!(String::de_bin(&mut o, &s).unwrap(), "hällo");
+        assert_eq!(o, s.len());
+    }
+
+    #[test]
+    fn vec_rejects_length_beyond_buffer() {
+        // One decodable u8 followed by a claim of billions more.
+        let mut d = only_len(1 << 32);
+        d.push(7);
+        let mut o = 0;
+        assert!(Vec::<u8>::de_bin(&mut o, &d).is_err());
+    }
+
+    #[test]
+    fn vec_roundtrips_variable_size_elements() {
+        // A long first element must not shrink the bound for later ones.
+        let v: Vec<String> = std::iter::once("x".repeat(200))
+            .chain((0..500).map(|_| "a".to_string()))
+            .collect();
+        let mut s = Vec::new();
+        v.ser_bin(&mut s);
+        let mut o = 0;
+        assert_eq!(Vec::<String>::de_bin(&mut o, &s).unwrap(), v);
+    }
+
+    /// A unit type serializes to nothing, so its count is unbounded by the
+    /// buffer — the case the absolute ceiling exists for.
+    #[derive(Debug)]
+    struct Unit;
+
+    impl DeBin for Unit {
+        fn de_bin(_o: &mut usize, _d: &[u8]) -> Result<Unit, DeBinErr> {
+            Ok(Unit)
+        }
+    }
+
+    #[test]
+    fn vec_of_zero_sized_elements_is_capped() {
+        let d = only_len(u64::MAX);
+        let mut o = 0;
+        assert!(Vec::<Unit>::de_bin(&mut o, &d).is_err());
+    }
+
+    #[derive(SerBin, DeBin, PartialEq, Debug)]
+    enum Tag {
+        A,
+        B(u32),
+    }
+
+    /// A failed read names what it read, where, how much and from how much.
+    #[test]
+    fn errors_name_the_read_that_failed() {
+        let e = u32::de_bin(&mut 1, &[0, 0, 0]).unwrap_err();
+        assert_eq!((e.msg.as_str(), e.o, e.l, e.s), ("u32", 1, 4, 3));
+        let e = bool::de_bin(&mut 0, &[]).unwrap_err();
+        assert_eq!((e.msg.as_str(), e.o, e.l, e.s), ("bool", 0, 1, 0));
+        let e = Tag::de_bin(&mut 0, &[9, 0]).unwrap_err();
+        assert_eq!((e.msg.as_str(), e.o, e.l, e.s), ("Tag", 2, 1, 2));
+        let mut s = Vec::new();
+        Tag::B(5).ser_bin(&mut s);
+        assert_eq!(Tag::de_bin(&mut 0, &s).unwrap(), Tag::B(5));
+        assert_eq!(Tag::de_bin(&mut 0, &[0, 0]).unwrap(), Tag::A);
+    }
+
+    #[test]
+    fn truncated_payloads_never_panic() {
+        let mut full = Vec::new();
+        vec!["alpha".to_string(), "beta".to_string()].ser_bin(&mut full);
+        for cut in 0..full.len() {
+            let mut o = 0;
+            let _ = Vec::<String>::de_bin(&mut o, &full[..cut]);
+        }
+    }
 }
