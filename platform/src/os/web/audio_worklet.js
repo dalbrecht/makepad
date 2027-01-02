@@ -70,18 +70,53 @@ class AudioWorklet extends AudioWorkletProcessor {
 
             }
         };
+        // The module declares every import the platform links against — threads, clocks,
+        // the network — and WebAssembly.instantiate refuses the whole module when one is
+        // missing, which left the audio thread without a callback. Complete the set from
+        // the module's own import list: clocks tell the time, a wake reaches the UI thread
+        // through the port, and everything else (spawning, sockets, HTTP) is not something
+        // the audio thread does, so those stubs report and return.
+        const report = (text) => this.port.postMessage({ message_type: "console_error", value: text });
+        // A split build can import the clocks and other functions only in the secondary.
+        let imports = WebAssembly.Module.imports(thread_info.module);
+        if (thread_info.secondary_module) {
+            imports = imports.concat(WebAssembly.Module.imports(thread_info.secondary_module));
+        }
+        for (const imp of imports) {
+            if (imp.module !== "env" || imp.kind !== "function" || env[imp.name] !== undefined) continue;
+            const name = imp.name;
+            if (name === "js_time_now") {
+                env[name] = () => Date.now() / 1000.0;
+            } else if (name === "js_monotonic_now") {
+                // The UI thread's clock (performance.now(), from the page's time
+                // origin): a worklet has no performance clock of its own.
+                const origin = options.processorOptions.time_origin || 0;
+                env[name] = () => (Date.now() - origin) / 1000.0;
+            } else if (name === "js_wake_ui") {
+                env[name] = () => this.port.postMessage({ message_type: "wake_ui" });
+            } else {
+                env[name] = (..._args) => { report("audio thread: " + name + " is not available on the audio thread"); return 0; };
+            }
+        }
         WebAssembly.instantiate(thread_info.module, { env }).then(async wasm => {
             await instantiate_secondary(wasm, env);
 
             wasm.exports.__stack_pointer.value = thread_info.stack_ptr;
             wasm.exports.__wasm_init_tls(thread_info.tls_ptr);
+            // A worklet may not block: its waits spin (the optimiser's
+            // `waits` pass).
+            if (wasm.exports.__makepad_cannot_block instanceof WebAssembly.Global) {
+                wasm.exports.__makepad_cannot_block.value = 1;
+            }
 
             this._context = {
                 exports: wasm.exports,
                 memory: env.memory,
+                f32: new Float32Array(env.memory.buffer),
+                started: { message_type: "audio_callback_started", sample_rate: 0, frames: 0, channels: 0 },
                 context_ptr: thread_info.context_ptr,
             }
-        }, error => {
+        }).catch(error => {
             this.port.postMessage({
                 message_type: "console_error",
                 value: "Cannot instantiate wasm" + error
@@ -90,20 +125,54 @@ class AudioWorklet extends AudioWorkletProcessor {
     }
 
     process(inputs, outputs, parameters) {
+        // A throw inside process() kills the processor silently (the page only sees an
+        // ErrorEvent without a message): report it once with the real text, then stop.
+        try {
+            return this.process_inner(inputs, outputs, parameters);
+        } catch (error) {
+            if (!this._reported) {
+                this._reported = true;
+                this.port.postMessage({
+                    message_type: "console_error",
+                    value: "audio worklet: process threw: " + (error && error.stack ? error.stack : error)
+                });
+            }
+            return false;
+        }
+    }
+
+    process_inner(inputs, outputs, parameters) {
         if (this._context !== undefined) {
             let context = this._context;
 
             let frames = outputs[0][0].length;
             let channels = outputs[0].length;
 
-            let output_ptr = context.exports.wasm_audio_output_entrypoint(context.context_ptr, frames, channels);
+            // The block's first frame (the context's frame counter); when it is heard is
+            // unknown here (NaN: no time): a worklet has no clock of the page's.
+            let output_ptr = context.exports.wasm_audio_output_entrypoint(
+                context.context_ptr,
+                frames,
+                channels,
+                sampleRate,
+                currentFrame,
+                NaN,
+            );
 
-            if (context.buffer_ref_len_check != context.memory.buffer.byteLength) {
-                context.f32 = new Float32Array(context.memory.buffer);
-                context.buffer_ref_len_check = context.memory.buffer.byteLength;
+            if (context.started) {
+                context.started.sample_rate = sampleRate;
+                context.started.frames = frames;
+                context.started.channels = channels;
+                this.port.postMessage(context.started);
+                context.started = null;
             }
 
-            let ptr_f32 = output_ptr >> 2;
+            // A shared memory view still covers the original pages after growth.
+            // Refresh only if the output buffer itself moved past those pages.
+            const ptr_f32 = output_ptr >>> 2;
+            if (ptr_f32 + frames * channels > context.f32.length) {
+                context.f32 = new Float32Array(context.memory.buffer);
+            }
             let f32 = context.f32;
             // lets copy the values from wasm to the output buffer
             for (let c = 0; c < channels; c++) {

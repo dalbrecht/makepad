@@ -163,7 +163,6 @@
 #![cfg_attr(not(any(feature = "x86", feature = "neon")), forbid(unsafe_code))]
 #![cfg_attr(not(feature = "std"), no_std)]
 #![cfg_attr(feature = "portable_simd", feature(portable_simd))]
-#![macro_use]
 extern crate alloc;
 extern crate core;
 
@@ -187,7 +186,9 @@ mod marker;
 mod mcu;
 mod mcu_prog;
 mod misc;
+#[cfg(any(not(makepad_os), all(feature = "neon", target_arch = "aarch64")))]
 mod unsafe_utils;
+#[cfg(not(makepad_os))]
 mod unsafe_utils_avx2;
 mod unsafe_utils_neon;
 mod upsampler;

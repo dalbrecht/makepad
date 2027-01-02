@@ -1,0 +1,25 @@
+[package]
+name = "makepad-remesh"
+version = "0.1.0"
+edition = "2021"
+description = "CPU port of FaithC v1.5 (Faithful Contouring): mesh <-> sparse voxel token codec / remesher"
+license = "MIT OR Apache-2.0"
+
+[[bin]]
+name = "makepad-remesh"
+path = "src/main.rs"
+
+[[example]]
+name = "xatlas_probe"
+required-features = ["xatlas"]
+
+[features]
+default = ["xatlas"]
+# The xatlas UV unwrap (`uv_xatlas_*`), for the AI mesh pipeline; a model runtime
+# that only simplifies and remeshes leaves it off.
+xatlas = ["dep:makepad-xatlas"]
+
+[dependencies]
+makepad-gltf = { path = "../gltf" }
+makepad-csg-math = { path = "../csg/csg_math", features = ["threads"] }
+makepad-xatlas = { path = "../xatlas", optional = true }

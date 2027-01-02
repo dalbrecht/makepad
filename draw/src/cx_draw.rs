@@ -1,6 +1,5 @@
 use {
     crate::{
-        draw_list_2d::DrawList2d,
         makepad_math::{dvec2, Vec2d},
         makepad_platform::{
             Area, Cx, CxDrawPassParent, CxDrawPassRect, DrawEvent, DrawListId, DrawPass,
@@ -9,7 +8,7 @@ use {
         nav::CxNavTreeRc,
         text::{fonts::Fonts, layouter, loader::FontFamilyDefinition},
     },
-    rustybuzz::UnicodeBuffer,
+    harfrust::UnicodeBuffer,
     std::{cell::RefCell, ops::Deref, ops::DerefMut, rc::Rc},
 };
 
@@ -27,8 +26,20 @@ pub struct CxDraw<'a> {
     pub draw_list_stack: Vec<DrawListId>,
     pub fonts: Rc<RefCell<Fonts>>,
     pub nav_tree_rc: CxNavTreeRc,
-    pub rustybuzz_buffer: Option<UnicodeBuffer>,
+    pub unicode_buffer: Option<UnicodeBuffer>,
 }
+
+#[derive(Default)]
+struct CxDrawScratch {
+    pass_stack: Vec<PassStackItem>,
+    draw_list_stack: Vec<DrawListId>,
+    unicode_buffer: Option<UnicodeBuffer>,
+}
+
+// Each nested context checks out its own storage. Capacity survives the
+// frame, including the pool inventory once its nesting high-water is known.
+#[derive(Default)]
+struct CxDrawScratchPool(Vec<CxDrawScratch>);
 
 impl<'a> Deref for CxDraw<'a> {
     type Target = Cx;
@@ -44,28 +55,41 @@ impl<'a> DerefMut for CxDraw<'a> {
 
 impl<'a> Drop for CxDraw<'a> {
     fn drop(&mut self) {
+        self.cx.is_in_draw_walk = false;
         if !self.fonts.borrow_mut().prepare_textures(self.cx) {
             self.cx.redraw_all();
         }
+        self.pass_stack.clear();
+        self.draw_list_stack.clear();
+        self.cx.global::<CxDrawScratchPool>().0.push(CxDrawScratch {
+            pass_stack: std::mem::take(&mut self.pass_stack),
+            draw_list_stack: std::mem::take(&mut self.draw_list_stack),
+            unicode_buffer: self.unicode_buffer.take(),
+        });
     }
 }
 
 impl<'a> CxDraw<'a> {
     pub fn new(cx: &'a mut Cx, draw_event: &'a DrawEvent) -> Self {
+        cx.is_in_draw_walk = true;
         Self::lazy_construct_fonts(cx);
         Self::lazy_construct_nav_tree(cx);
-        cx.redraw_id += 1;
+        cx.begin_draw_context();
         let fonts = cx.get_global::<Rc<RefCell<Fonts>>>().clone();
-        fonts.borrow_mut().prepare_atlases_if_needed(cx);
+        fonts.borrow_mut().prepare_atlases_if_needed(cx, draw_event);
         let nav_tree_rc = cx.get_global::<CxNavTreeRc>().clone();
+        let mut scratch = cx.global::<CxDrawScratchPool>().0.pop().unwrap_or_default();
+        scratch.pass_stack.reserve(16);
+        scratch.draw_list_stack.reserve(64);
+        let unicode_buffer = scratch.unicode_buffer.take().or_else(|| Some(UnicodeBuffer::new()));
         Self {
             fonts,
             cx,
             draw_event,
-            pass_stack: Vec::new(),
-            draw_list_stack: Vec::with_capacity(64),
+            pass_stack: scratch.pass_stack,
+            draw_list_stack: scratch.draw_list_stack,
             nav_tree_rc,
-            rustybuzz_buffer: Some(UnicodeBuffer::new()),
+            unicode_buffer,
         }
     }
 }
@@ -81,14 +105,54 @@ impl<'a> CxDraw<'a> {
             return false;
         }
         let mut fonts = Fonts::new(cx, layouter::Settings::default());
+        crate::text::system_faces::register_probe(cx);
+        crate::text::scan::start(cx, &mut fonts);
         fonts.define_font_family(
             0.into(),
             FontFamilyDefinition {
                 font_ids: vec![],
                 expected_member_count: 0,
+                diagnostics: Default::default(),
+                after_system_fallbacks: 0,
             },
         );
         cx.set_global(Rc::new(RefCell::new(fonts)));
+        // a finished glyph upgrade (MSDF worker) raises the UI signal: redraw so the next draw
+        // applies it, instead of keeping the stand-in glyphs until unrelated input
+        cx.signal_hooks.push(|cx| {
+            // ... and a finished system font lookup (or the index build its text waited for)
+            // completes its families
+            // (a finished OS fallback lookup is taken in here, or by a draw, and redraws only
+            // what it changed; fonts borrowed elsewhere redraw, so a draw takes the news in)
+            let state = cx.get_global_ref::<Rc<RefCell<Fonts>>>().map(|fonts| {
+                fonts.try_borrow_mut().map(|mut fonts| (fonts.msdf_results_waiting(), fonts.land_system_fallbacks()))
+            });
+            let (msdf, landed) = match state {
+                Some(Ok(state)) => state,
+                Some(Err(_)) => (false, true),
+                None => (false, false),
+            };
+            let waiting = msdf | landed | crate::text::system_faces::has_news(cx);
+            if waiting {
+                cx.redraw_all();
+            }
+        });
+        #[cfg(target_arch = "wasm32")]
+        cx.event_hooks.push(Fonts::handle_event);
+        #[cfg(target_arch = "wasm32")]
+        cx.register_async_load_probe("glyph", |cx| {
+            cx.get_global_ref::<Rc<RefCell<Fonts>>>()
+                .and_then(|fonts| fonts.try_borrow().ok().map(|fonts| fonts.pending_glyph_rasters()))
+                .unwrap_or(0)
+        });
+        // natively the HAL's "glyph" probe counts the requests it sent; this draw's own requests
+        // reach it only at the draw's end, so it asks for those here
+        #[cfg(not(target_arch = "wasm32"))]
+        cx.hal_count_queued_glyph_requests(|cx| {
+            cx.get_global_ref::<Rc<RefCell<Fonts>>>()
+                .and_then(|fonts| fonts.try_borrow().ok().map(|fonts| fonts.queued_glyph_requests()))
+                .unwrap_or(0)
+        });
         true
     }
 
@@ -101,14 +165,35 @@ impl<'a> CxDraw<'a> {
         self.pass_stack.last().unwrap().dpi_factor
     }
 
+    /// Re-target the current pass to rasterise at `dpi_factor`: the pass's
+    /// own density and the recording stack's dpi both change (an XR panel
+    /// drawing 2D children at its own density). Distinct from
+    /// `set_current_pass_display_dpi_factor`, which leaves the raster density
+    /// alone and only changes what screen-space decisions read.
     pub fn set_current_pass_dpi_factor(&mut self, dpi_factor: f64) {
         if let Some(pass_id) = self.pass_stack.last().map(|stack_item| stack_item.pass_id) {
             if let Some(stack_item) = self.pass_stack.last_mut() {
                 stack_item.dpi_factor = dpi_factor;
             }
+            let uniforms_gen = self.cx.next_uniform_gen();
             let cxpass = &mut self.passes[pass_id];
             cxpass.dpi_factor = Some(dpi_factor);
-            cxpass.set_dpi_factor(dpi_factor);
+            cxpass.set_dpi_factor(dpi_factor, uniforms_gen);
+        }
+    }
+
+    /// The current pass is rasterised at its own density but displayed at
+    /// `display`: `current_dpi_factor()` and the pass uniform
+    /// `display_dpi_factor` read the display density from here to the end
+    /// of the pass, the raster keeps the pass density. Every screen-space
+    /// decision (LOD, fades, minimum widths) taken while recording into
+    /// such a pass then matches the pass it is composited into.
+    pub fn set_current_pass_display_dpi_factor(&mut self, display: f64) {
+        if let Some(stack_item) = self.pass_stack.last_mut() {
+            stack_item.dpi_factor = display;
+            let pass_id = stack_item.pass_id;
+            let uniforms_gen = self.cx.next_uniform_gen();
+            self.passes[pass_id].set_display_dpi_factor(Some(display), uniforms_gen);
         }
     }
 
@@ -116,10 +201,34 @@ impl<'a> CxDraw<'a> {
         !self.pass_stack.is_empty()
     }
 
+    /// Declare `pass` a dependency of the pass being drawn, on behalf of the
+    /// draw list being recorded: call it on every draw that consumes the
+    /// pass's texture, whether or not the pass is begun again. A list that is
+    /// recorded again without it orphans the pass, which then stops painting
+    /// (`Cx::pass_attachment_is_stale`).
     pub fn make_child_pass(&mut self, pass: &DrawPass) {
-        let pass_id = self.pass_stack.last().unwrap().pass_id;
-        let cxpass = &mut self.passes[pass.draw_pass_id()];
-        cxpass.parent = CxDrawPassParent::DrawPass(pass_id);
+        self.make_child_pass_id(pass.draw_pass_id());
+    }
+
+    /// Attach a pass by id, with the same per-draw ownership as [`Self::make_child_pass`].
+    pub fn make_child_pass_id(&mut self, id: DrawPassId) {
+        let parent = self.pass_stack.last().unwrap().pass_id;
+        let attached_by = self.draw_list_stack.last().cloned();
+        self.cx.attach_child_pass(id, parent, attached_by);
+    }
+
+    /// Declare that the pass being drawn samples `pass`'s output, on behalf
+    /// of the draw list being recorded. Call it on every draw that samples
+    /// the output so the read stays current when the list is recorded again.
+    pub fn read_pass(&mut self, pass: &DrawPass) {
+        self.read_pass_id(pass.draw_pass_id());
+    }
+
+    /// Declare a read by pass id, with the same per-draw ownership as [`Self::read_pass`].
+    pub fn read_pass_id(&mut self, id: DrawPassId) {
+        let reader = self.pass_stack.last().unwrap().pass_id;
+        let declared_by = self.draw_list_stack.last().copied();
+        self.cx.add_pass_reader(id, reader, declared_by);
     }
 
     pub fn begin_pass(&mut self, pass: &DrawPass, dpi_override: Option<f64>) {
@@ -144,6 +253,10 @@ impl<'a> CxDraw<'a> {
             }
         };
         self.passes[pass.draw_pass_id()].dpi_factor = Some(dpi_factor);
+        if self.passes[pass.draw_pass_id()].display_dpi_factor.is_some() {
+            let uniforms_gen = self.cx.next_uniform_gen();
+            self.passes[pass.draw_pass_id()].set_display_dpi_factor(None, uniforms_gen);
+        }
 
         self.pass_stack.push(PassStackItem {
             dpi_factor,
@@ -185,6 +298,17 @@ impl<'a> CxDraw<'a> {
         self.passes[pass.pass_id()].pass_rect = Some(CxPassRect::ScaledArea(area, scale));
     }   */
 
+    /// The pass being drawn (the parent of any pass a draw declares with
+    /// [`CxDraw::make_child_pass`]).
+    pub fn current_pass_id(&self) -> DrawPassId {
+        self.pass_stack.last().unwrap().pass_id
+    }
+
+    /// Asks [`Cx::draw_shader_ready_in`] between beginning and ending the current pass.
+    pub fn draw_shader_ready_here(&self, shader: crate::makepad_platform::DrawShaderId) -> bool {
+        self.cx.draw_shader_ready_in(shader, self.current_pass_id())
+    }
+
     pub fn current_pass_size(&self) -> Vec2d {
         self.cx
             .get_pass_rect(
@@ -195,10 +319,62 @@ impl<'a> CxDraw<'a> {
             .unwrap_or(dvec2(0.0, 0.0))
     }
 
-    pub fn append_sub_draw_list(&mut self, draw_list_2d: &DrawList2d) {
-        let dl = &mut self.cx.draw_lists[*self.draw_list_stack.last().unwrap()];
-        dl.append_sub_list(self.cx.redraw_id, draw_list_2d.id());
+    /// Returns the owning window's inner size in layout points. Texture and
+    /// cache passes deliberately walk through their parent-pass chain instead
+    /// of exposing their render-target size as viewport units. A pass tree
+    /// without a window uses its root pass rectangle.
+    pub fn owning_window_or_root_pass_size(&self) -> Vec2d {
+        let Some(stack_item) = self.pass_stack.last() else {
+            return dvec2(f64::NAN, f64::NAN);
+        };
+        let mut pass_id = stack_item.pass_id;
+        for _ in 0..25 {
+            match self.passes[pass_id].parent {
+                CxDrawPassParent::Window(window_id) => {
+                    return self.windows[window_id].get_inner_size();
+                }
+                CxDrawPassParent::DrawPass(parent) => pass_id = parent,
+                _ => {
+                    return self
+                        .get_pass_rect(pass_id, self.current_dpi_factor())
+                        .map(|rect| rect.size)
+                        .unwrap_or(dvec2(f64::NAN, f64::NAN));
+                }
+            }
+        }
+        dvec2(f64::NAN, f64::NAN)
     }
+
+    /// The density of the window the current pass draws for (`owning_window_or_root_pass_size`'s
+    /// window): what content laid out in that window's points rasterises at, whatever pass it is
+    /// nested in. A pixel-addressed target (a `RenderTarget`, dpi 1) in between does not change
+    /// it: a window's content drawn into a pass under one is still drawn at the window's dpi.
+    /// Without a window, the current pass's dpi.
+    pub fn owning_window_dpi_factor(&self) -> f64 {
+        let Some(stack_item) = self.pass_stack.last() else {
+            return 1.0;
+        };
+        let mut pass_id = stack_item.pass_id;
+        for _ in 0..25 {
+            match self.passes[pass_id].parent {
+                CxDrawPassParent::Window(window_id) => {
+                    let dpi = self.windows[window_id].window_geom.dpi_factor;
+                    return if dpi.is_finite() && dpi > 0.0 { dpi } else { self.current_dpi_factor() };
+                }
+                CxDrawPassParent::DrawPass(parent) => pass_id = parent,
+                _ => break,
+            }
+        }
+        self.current_dpi_factor()
+    }
+
+    /// The paint-order depth the current pass adds per draw call: what a
+    /// drawer that splits one call into several must take back off through
+    /// `draw_depth` for its later calls to keep the depth of the one call.
+    pub fn current_pass_zbias_step(&self) -> f32 {
+        self.cx.passes[self.pass_stack.last().unwrap().pass_id].zbias_step
+    }
+
 
     /*pub fn set_sweep_lock(&mut self, lock:Area){
         *self.overlay_sweep_lock.as_ref().unwrap().borrow_mut() = lock;

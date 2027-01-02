@@ -1,132 +1,20 @@
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    mem,
-};
+//! The section-level tools of `cargo makepad wasm`: custom section
+//! stripping, function splitting into a primary and a secondary module, and
+//! data segment splitting. Modules are read with stitch's decoder (as the
+//! optimiser reads them); sections and bodies that pass through unchanged
+//! are copied byte for byte.
 
-#[derive(Clone, Debug)]
-struct Reader<'a> {
-    bytes: &'a [u8],
-    offset: usize,
-}
+use crate::opt::encode;
+use crate::opt::ir::*;
+use crate::opt::remap::{Remap, GONE};
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct WasmParseError;
 
-impl<'a> Reader<'a> {
-    fn new(bytes: &'a [u8]) -> Reader<'a> {
-        Reader { bytes, offset: 0 }
-    }
-
-    fn skip(&mut self, count: usize) -> Result<(), WasmParseError> {
-        if count > self.bytes.len() {
-            return Err(WasmParseError);
-        }
-        self.offset += count;
-        self.bytes = &self.bytes[count..];
-        Ok(())
-    }
-
-    fn read(&mut self, bytes: &mut [u8]) -> Result<(), WasmParseError> {
-        if bytes.len() > self.bytes.len() {
-            return Err(WasmParseError);
-        }
-        bytes.copy_from_slice(&self.bytes[..bytes.len()]);
-        self.bytes = &self.bytes[bytes.len()..];
-        self.offset += bytes.len();
-        Ok(())
-    }
-
-    fn read_u8(&mut self) -> Result<u8, WasmParseError> {
-        let mut bytes = [0; mem::size_of::<u8>()];
-        self.read(&mut bytes)?;
-        Ok(u8::from_le_bytes(bytes))
-    }
-
-    fn read_u32(&mut self) -> Result<u32, WasmParseError> {
-        let mut bytes = [0; mem::size_of::<u32>()];
-        self.read(&mut bytes)?;
-        Ok(u32::from_le_bytes(bytes))
-    }
-
-    fn read_var_u32(&mut self) -> Result<u32, WasmParseError> {
-        let byte = self.read_u8()? as u32;
-        if byte & 0x80 == 0 {
-            return Ok(byte);
-        }
-
-        let mut result = byte & 0x7F;
-        let mut shift = 7;
-        loop {
-            let byte = self.read_u8()?;
-            result |= ((byte & 0x7F) as u32) << shift;
-            if shift >= 25 && (byte >> (32 - shift)) != 0 {
-                // The continuation bit or unused bits are set.
-                return Err(WasmParseError);
-            }
-            shift += 7;
-            if (byte & 0x80) == 0 {
-                break;
-            }
-        }
-        Ok(result)
-    }
-
-    fn read_var_i32(&mut self) -> Result<i32, WasmParseError> {
-        let mut result = 0i32;
-        let mut shift = 0;
-        let mut byte;
-
-        loop {
-            byte = self.read_u8()?;
-            result |= ((byte & 0x7f) as i32) << shift;
-            shift += 7;
-            if (byte & 0x80) == 0 {
-                break;
-            }
-            if shift >= 35 {
-                return Err(WasmParseError);
-            }
-        }
-
-        if shift < 32 && (byte & 0x40) != 0 {
-            result |= !0 << shift;
-        }
-
-        Ok(result)
-    }
-
-    fn read_var_i64(&mut self) -> Result<i64, WasmParseError> {
-        let mut result = 0i64;
-        let mut shift = 0;
-        let mut byte;
-
-        loop {
-            byte = self.read_u8()?;
-            result |= ((byte & 0x7f) as i64) << shift;
-            shift += 7;
-            if (byte & 0x80) == 0 {
-                break;
-            }
-            if shift >= 70 {
-                return Err(WasmParseError);
-            }
-        }
-
-        if shift < 64 && (byte & 0x40) != 0 {
-            result |= !0 << shift;
-        }
-
-        Ok(result)
-    }
-
-    fn read_vec(&mut self, len: usize) -> Result<Vec<u8>, WasmParseError> {
-        if len > self.bytes.len() {
-            return Err(WasmParseError);
-        }
-        let out = self.bytes[..len].to_vec();
-        self.skip(len)?;
-        Ok(out)
-    }
+/// The module decoded by stitch's decoder, with where its parts sit.
+fn decode_module(buf: &[u8]) -> Result<(Module, Layout), WasmParseError> {
+    Module::decode_with_layout(buf, Features::default()).map_err(|_| WasmParseError)
 }
 
 #[derive(Clone, Debug)]
@@ -161,51 +49,22 @@ pub struct WasmDataSplitResult {
 }
 
 fn read_wasm_sections(buf: &[u8]) -> Result<Vec<WasmSection>, WasmParseError> {
-    let mut sections = Vec::new();
-    let mut reader = Reader::new(buf);
-    if reader.read_u32()? != 0x6d736100 {
-        println!("Not a wasm file!");
-        return Err(WasmParseError);
-    }
-    if reader.read_u32()? != 0x1 {
-        println!("Wrong version");
-        return Err(WasmParseError);
-    }
-    loop {
-        let offset = reader.offset;
-        if let Ok(type_id) = reader.read_u8() {
-            let payload_len = reader.read_var_u32()? as usize;
-            let start = reader.offset;
-            if type_id == 0 {
-                let name_len = reader.read_var_u32()? as usize;
-                if let Ok(name) = std::str::from_utf8(&reader.bytes[0..name_len]) {
-                    sections.push(WasmSection {
-                        start: offset,
-                        type_id,
-                        end: offset + payload_len + (start - offset),
-                        payload_start: start,
-                        name: name.to_string(),
-                    })
-                } else {
-                    return Err(WasmParseError);
-                }
-                let end = reader.offset;
-                reader.skip(payload_len - (end - start))?;
-            } else {
-                sections.push(WasmSection {
-                    start: offset,
-                    type_id,
-                    end: offset + payload_len + (start - offset),
-                    payload_start: start,
-                    name: "".to_string(),
-                });
-                reader.skip(payload_len)?;
-            }
-        } else {
-            break;
-        }
-    }
-    Ok(sections)
+    let (_, layout) = decode_module(buf)?;
+    Ok(sections_of(&layout))
+}
+
+fn sections_of(layout: &Layout) -> Vec<WasmSection> {
+    layout
+        .sections
+        .iter()
+        .map(|section| WasmSection {
+            type_id: section.id,
+            start: section.bytes.start,
+            end: section.bytes.end,
+            payload_start: section.payload.start,
+            name: section.name.clone(),
+        })
+        .collect()
 }
 
 fn is_debug_section(section: &WasmSection) -> bool {
@@ -248,26 +107,28 @@ where
     Ok(rewritten)
 }
 
-fn rewrite_wasm_section(
+fn rewrite_data_sections(
     buf: &[u8],
-    section_type_id: u8,
+    layout: &Layout,
+    count: u32,
     replacement_payload: &[u8],
-) -> Result<Vec<u8>, WasmParseError> {
-    let sections = read_wasm_sections(buf)?;
+) -> Vec<u8> {
     let mut rewritten = Vec::with_capacity(buf.len());
     rewritten.extend_from_slice(&buf[..8]);
 
-    for section in &sections {
-        if section.type_id == section_type_id {
-            rewritten.push(section.type_id);
-            rewritten.extend_from_slice(&encode_var_u32(replacement_payload.len() as u32));
-            rewritten.extend_from_slice(replacement_payload);
+    let data_count = encode_var_u32(count);
+    for section in &layout.sections {
+        if matches!(section.id, 11 | 12) {
+            let payload = if section.id == 11 { replacement_payload } else { &data_count };
+            rewritten.push(section.id);
+            rewritten.extend_from_slice(&encode_var_u32(payload.len() as u32));
+            rewritten.extend_from_slice(payload);
         } else {
-            rewritten.extend_from_slice(&buf[section.start..section.end]);
+            rewritten.extend_from_slice(&buf[section.bytes.clone()]);
         }
     }
 
-    Ok(rewritten)
+    rewritten
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -323,52 +184,28 @@ fn encode_const_i32_expr(offset: u32) -> Vec<u8> {
     out
 }
 
-fn parse_const_i32_expr(reader: &mut Reader<'_>) -> Result<u32, WasmParseError> {
-    if reader.read_u8()? != 0x41 {
-        return Err(WasmParseError);
-    }
-    let value = reader.read_var_i32()?;
-    if value < 0 {
-        return Err(WasmParseError);
-    }
-    if reader.read_u8()? != 0x0b {
-        return Err(WasmParseError);
-    }
-    Ok(value as u32)
-}
-
-fn parse_data_segments(
-    buf: &[u8],
-    data_section: &WasmSection,
-) -> Result<Vec<WasmDataSegment>, WasmParseError> {
-    let mut reader = Reader::new(&buf[data_section.payload_start..data_section.end]);
-    let segment_count = reader.read_var_u32()? as usize;
-    let mut segments = Vec::with_capacity(segment_count);
-
-    for _ in 0..segment_count {
-        let flags = reader.read_var_u32()?;
-        let kind = match flags {
-            0 => WasmDataSegmentKind::Active {
-                memory_index: 0,
-                offset: parse_const_i32_expr(&mut reader)?,
-            },
-            1 => WasmDataSegmentKind::Passive,
-            2 => WasmDataSegmentKind::Active {
-                memory_index: reader.read_var_u32()?,
-                offset: parse_const_i32_expr(&mut reader)?,
-            },
-            _ => return Err(WasmParseError),
-        };
-        let len = reader.read_var_u32()? as usize;
-        let bytes = reader.read_vec(len)?;
-        segments.push(WasmDataSegment { kind, bytes });
-    }
-
-    if !reader.bytes.is_empty() {
-        return Err(WasmParseError);
-    }
-
-    Ok(segments)
+/// The data segments, every active one at a non-negative constant offset.
+fn data_segments(module: &Module) -> Result<Vec<WasmDataSegment>, WasmParseError> {
+    module
+        .datas
+        .iter()
+        .map(|data| {
+            let kind = match &data.mode {
+                DataMode::Passive => WasmDataSegmentKind::Passive,
+                DataMode::Active { memory, offset } => match offset.as_slice() {
+                    [Instr::I32Const(at), Instr::End] if *at >= 0 => WasmDataSegmentKind::Active {
+                        memory_index: *memory,
+                        offset: *at as u32,
+                    },
+                    _ => return Err(WasmParseError),
+                },
+            };
+            Ok(WasmDataSegment {
+                kind,
+                bytes: data.bytes.clone(),
+            })
+        })
+        .collect()
 }
 
 fn encode_split_data(segments: &[WasmDataSegment]) -> Vec<u8> {
@@ -457,17 +294,21 @@ pub fn wasm_optimize_size(buf: &[u8]) -> Result<Vec<u8>, WasmParseError> {
 // ---------------------------------------------------------------------------
 
 #[derive(Clone, Debug)]
-struct WasmFuncType {
-    params: Vec<u8>,
-    #[allow(dead_code)]
-    results: Vec<u8>,
-}
-
-#[derive(Clone, Debug)]
 struct WasmLimits {
     has_max: bool,
     min: u32,
     max: u32,
+}
+
+impl WasmLimits {
+    fn grow(&self, count: u32) -> Result<Self, WasmParseError> {
+        let min = self.min.checked_add(count).ok_or(WasmParseError)?;
+        Ok(Self {
+            has_max: self.has_max,
+            min,
+            max: self.max.max(min),
+        })
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -512,32 +353,24 @@ struct WasmCodeBody {
 
 #[derive(Clone, Debug)]
 struct WasmModuleInfo {
-    types: Vec<WasmFuncType>,
+    types: Vec<FuncType>,
     imports: Vec<WasmImport>,
     num_func_imports: u32,
     num_table_imports: u32,
     num_memory_imports: u32,
     num_global_imports: u32,
-    func_type_indices: Vec<u32>,
+    funcs: Vec<Func>,
     tables: Vec<WasmTableDef>,
     memories: Vec<WasmMemoryDef>,
     globals: Vec<WasmGlobalDef>,
     exports: Vec<WasmExport>,
     code_bodies: Vec<WasmCodeBody>,
-    active_element_func_indices: BTreeSet<u32>,
+    /// The functions each defined function calls or references directly.
+    direct_refs: Vec<BTreeSet<u32>>,
+    referenced_functions: BTreeSet<u32>,
+    startup_table: Option<u32>,
     start_func_index: Option<u32>,
     sections: Vec<WasmSection>,
-}
-
-fn read_limits(reader: &mut Reader<'_>) -> Result<WasmLimits, WasmParseError> {
-    let flag = reader.read_u8()?;
-    let min = reader.read_var_u32()?;
-    let (has_max, max) = if flag & 1 != 0 {
-        (true, reader.read_var_u32()?)
-    } else {
-        (false, 0)
-    };
-    Ok(WasmLimits { has_max, min, max })
 }
 
 fn encode_limits(limits: &WasmLimits) -> Vec<u8> {
@@ -553,541 +386,144 @@ fn encode_limits(limits: &WasmLimits) -> Vec<u8> {
     out
 }
 
-fn read_string(reader: &mut Reader<'_>) -> Result<String, WasmParseError> {
-    let len = reader.read_var_u32()? as usize;
-    let bytes = reader.read_vec(len)?;
-    String::from_utf8(bytes).map_err(|_| WasmParseError)
-}
-
 fn encode_string(s: &str) -> Vec<u8> {
     let mut out = encode_var_u32(s.len() as u32);
     out.extend_from_slice(s.as_bytes());
     out
 }
 
-fn parse_type_section(
-    buf: &[u8],
-    section: &WasmSection,
-) -> Result<Vec<WasmFuncType>, WasmParseError> {
-    let mut reader = Reader::new(&buf[section.payload_start..section.end]);
-    let count = reader.read_var_u32()? as usize;
-    let mut types = Vec::with_capacity(count);
-    for _ in 0..count {
-        if reader.read_u8()? != 0x60 {
-            return Err(WasmParseError);
-        }
-        let param_count = reader.read_var_u32()? as usize;
-        let params = reader.read_vec(param_count)?;
-        let result_count = reader.read_var_u32()? as usize;
-        let results = reader.read_vec(result_count)?;
-        types.push(WasmFuncType { params, results });
+fn limits_of(limits: &Limits) -> WasmLimits {
+    WasmLimits {
+        has_max: limits.max.is_some(),
+        min: limits.min,
+        max: limits.max.unwrap_or(0),
     }
-    Ok(types)
-}
-
-fn parse_import_section(
-    buf: &[u8],
-    section: &WasmSection,
-) -> Result<Vec<WasmImport>, WasmParseError> {
-    let mut reader = Reader::new(&buf[section.payload_start..section.end]);
-    let count = reader.read_var_u32()? as usize;
-    let mut imports = Vec::with_capacity(count);
-    for _ in 0..count {
-        let module = read_string(&mut reader)?;
-        let field = read_string(&mut reader)?;
-        let kind = reader.read_u8()?;
-        let desc_start = reader.offset;
-        match kind {
-            0 => {
-                reader.read_var_u32()?;
-            } // func: type index
-            1 => {
-                reader.read_u8()?;
-                read_limits(&mut reader)?;
-            } // table: reftype + limits
-            2 => {
-                read_limits(&mut reader)?;
-            } // memory: limits
-            3 => {
-                reader.read_u8()?;
-                reader.read_u8()?;
-            } // global: valtype + mut
-            _ => return Err(WasmParseError),
-        }
-        let desc_end = reader.offset;
-        let desc_bytes =
-            buf[section.payload_start + desc_start..section.payload_start + desc_end].to_vec();
-        imports.push(WasmImport {
-            module,
-            field,
-            kind,
-            descriptor: desc_bytes,
-        });
-    }
-    Ok(imports)
-}
-
-fn parse_function_section(buf: &[u8], section: &WasmSection) -> Result<Vec<u32>, WasmParseError> {
-    let mut reader = Reader::new(&buf[section.payload_start..section.end]);
-    let count = reader.read_var_u32()? as usize;
-    let mut indices = Vec::with_capacity(count);
-    for _ in 0..count {
-        indices.push(reader.read_var_u32()?);
-    }
-    Ok(indices)
-}
-
-fn parse_table_section(
-    buf: &[u8],
-    section: &WasmSection,
-) -> Result<Vec<WasmTableDef>, WasmParseError> {
-    let mut reader = Reader::new(&buf[section.payload_start..section.end]);
-    let count = reader.read_var_u32()? as usize;
-    let mut tables = Vec::with_capacity(count);
-    for _ in 0..count {
-        let reftype = reader.read_u8()?;
-        let limits = read_limits(&mut reader)?;
-        tables.push(WasmTableDef { reftype, limits });
-    }
-    Ok(tables)
-}
-
-fn parse_memory_section(
-    buf: &[u8],
-    section: &WasmSection,
-) -> Result<Vec<WasmMemoryDef>, WasmParseError> {
-    let mut reader = Reader::new(&buf[section.payload_start..section.end]);
-    let count = reader.read_var_u32()? as usize;
-    let mut memories = Vec::with_capacity(count);
-    for _ in 0..count {
-        let limits = read_limits(&mut reader)?;
-        memories.push(WasmMemoryDef { limits });
-    }
-    Ok(memories)
-}
-
-fn parse_global_section(
-    buf: &[u8],
-    section: &WasmSection,
-) -> Result<Vec<WasmGlobalDef>, WasmParseError> {
-    let mut reader = Reader::new(&buf[section.payload_start..section.end]);
-    let count = reader.read_var_u32()? as usize;
-    let mut globals = Vec::with_capacity(count);
-    for _ in 0..count {
-        let valtype = reader.read_u8()?;
-        let mutable = reader.read_u8()?;
-        // Skip init_expr: scan for end byte (0x0b) at top block level.
-        // MVP init_exprs have no nested blocks.
-        loop {
-            let byte = reader.read_u8()?;
-            if byte == 0x0b {
-                break;
-            }
-            // Skip operands of common init_expr instructions
-            match byte {
-                0x41 => {
-                    reader.read_var_i32()?;
-                } // i32.const
-                0x42 => {
-                    // i64.const (var_i64)
-                    loop {
-                        let b = reader.read_u8()?;
-                        if b & 0x80 == 0 {
-                            break;
-                        }
-                    }
-                }
-                0x43 => {
-                    reader.skip(4)?;
-                } // f32.const
-                0x44 => {
-                    reader.skip(8)?;
-                } // f64.const
-                0x23 => {
-                    reader.read_var_u32()?;
-                } // global.get
-                0xD2 => {
-                    reader.read_var_u32()?;
-                } // ref.func
-                0xD0 => {
-                    reader.read_u8()?;
-                } // ref.null
-                _ => {} // unknown, hope it has no operands
-            }
-        }
-        globals.push(WasmGlobalDef { valtype, mutable });
-    }
-    Ok(globals)
-}
-
-fn parse_export_section(
-    buf: &[u8],
-    section: &WasmSection,
-) -> Result<Vec<WasmExport>, WasmParseError> {
-    let mut reader = Reader::new(&buf[section.payload_start..section.end]);
-    let count = reader.read_var_u32()? as usize;
-    let mut exports = Vec::with_capacity(count);
-    for _ in 0..count {
-        let name = read_string(&mut reader)?;
-        let kind = reader.read_u8()?;
-        let index = reader.read_var_u32()?;
-        exports.push(WasmExport { name, kind, index });
-    }
-    Ok(exports)
-}
-
-fn parse_expr_func_refs(reader: &mut Reader<'_>) -> Result<BTreeSet<u32>, WasmParseError> {
-    let mut refs = BTreeSet::new();
-    loop {
-        let opcode = reader.read_u8()?;
-        if opcode == 0x0b {
-            break;
-        }
-        match opcode {
-            0x41 => {
-                reader.read_var_i32()?;
-            }
-            0x42 => {
-                reader.read_var_i64()?;
-            }
-            0x43 => {
-                reader.skip(4)?;
-            }
-            0x44 => {
-                reader.skip(8)?;
-            }
-            0x23 => {
-                reader.read_var_u32()?;
-            }
-            0xd0 => {
-                reader.read_var_i32()?;
-            }
-            0xd2 => {
-                refs.insert(reader.read_var_u32()?);
-            }
-            _ => {}
-        }
-    }
-    Ok(refs)
-}
-
-fn parse_element_section(
-    buf: &[u8],
-    section: &WasmSection,
-) -> Result<BTreeSet<u32>, WasmParseError> {
-    let mut reader = Reader::new(&buf[section.payload_start..section.end]);
-    let count = reader.read_var_u32()? as usize;
-    let mut refs = BTreeSet::new();
-    for _ in 0..count {
-        match reader.read_var_u32()? {
-            0 => {
-                let _ = parse_expr_func_refs(&mut reader)?;
-                let item_count = reader.read_var_u32()? as usize;
-                for _ in 0..item_count {
-                    refs.insert(reader.read_var_u32()?);
-                }
-            }
-            1 => {
-                reader.read_u8()?;
-                let item_count = reader.read_var_u32()? as usize;
-                for _ in 0..item_count {
-                    reader.read_var_u32()?;
-                }
-            }
-            2 => {
-                reader.read_var_u32()?;
-                let _ = parse_expr_func_refs(&mut reader)?;
-                reader.read_u8()?;
-                let item_count = reader.read_var_u32()? as usize;
-                for _ in 0..item_count {
-                    refs.insert(reader.read_var_u32()?);
-                }
-            }
-            3 => {
-                reader.read_u8()?;
-                let item_count = reader.read_var_u32()? as usize;
-                for _ in 0..item_count {
-                    reader.read_var_u32()?;
-                }
-            }
-            4 => {
-                let _ = parse_expr_func_refs(&mut reader)?;
-                let item_count = reader.read_var_u32()? as usize;
-                for _ in 0..item_count {
-                    refs.extend(parse_expr_func_refs(&mut reader)?);
-                }
-            }
-            5 => {
-                reader.read_u8()?;
-                let item_count = reader.read_var_u32()? as usize;
-                for _ in 0..item_count {
-                    let _ = parse_expr_func_refs(&mut reader)?;
-                }
-            }
-            6 => {
-                reader.read_var_u32()?;
-                let _ = parse_expr_func_refs(&mut reader)?;
-                reader.read_u8()?;
-                let item_count = reader.read_var_u32()? as usize;
-                for _ in 0..item_count {
-                    refs.extend(parse_expr_func_refs(&mut reader)?);
-                }
-            }
-            7 => {
-                reader.read_u8()?;
-                let item_count = reader.read_var_u32()? as usize;
-                for _ in 0..item_count {
-                    let _ = parse_expr_func_refs(&mut reader)?;
-                }
-            }
-            _ => return Err(WasmParseError),
-        }
-    }
-    Ok(refs)
-}
-
-fn parse_code_bodies(
-    buf: &[u8],
-    section: &WasmSection,
-) -> Result<Vec<WasmCodeBody>, WasmParseError> {
-    let mut reader = Reader::new(&buf[section.payload_start..section.end]);
-    let count = reader.read_var_u32()? as usize;
-    let mut bodies = Vec::with_capacity(count);
-    for _ in 0..count {
-        let body_start = section.payload_start + reader.offset;
-        let body_size = reader.read_var_u32()? as usize;
-        let content_start = section.payload_start + reader.offset;
-        reader.skip(body_size)?;
-        let _ = content_start; // body bytes are at content_start..content_start+body_size
-        bodies.push(WasmCodeBody {
-            start: body_start,
-            end: section.payload_start + reader.offset,
-        });
-    }
-    Ok(bodies)
 }
 
 fn parse_wasm_module_info(buf: &[u8]) -> Result<WasmModuleInfo, WasmParseError> {
-    let sections = read_wasm_sections(buf)?;
-    let mut info = WasmModuleInfo {
-        types: Vec::new(),
-        imports: Vec::new(),
-        num_func_imports: 0,
-        num_table_imports: 0,
-        num_memory_imports: 0,
-        num_global_imports: 0,
-        func_type_indices: Vec::new(),
-        tables: Vec::new(),
-        memories: Vec::new(),
-        globals: Vec::new(),
-        exports: Vec::new(),
-        code_bodies: Vec::new(),
-        active_element_func_indices: BTreeSet::new(),
-        start_func_index: None,
-        sections,
+    let (module, layout) = decode_module(buf)?;
+    let kind_byte = |kind: ExternKind| match kind {
+        ExternKind::Func => 0,
+        ExternKind::Table => 1,
+        ExternKind::Memory => 2,
+        ExternKind::Global => 3,
     };
-
-    for section in &info.sections {
-        match section.type_id {
-            1 => info.types = parse_type_section(buf, section)?,
-            2 => info.imports = parse_import_section(buf, section)?,
-            3 => info.func_type_indices = parse_function_section(buf, section)?,
-            4 => info.tables = parse_table_section(buf, section)?,
-            5 => info.memories = parse_memory_section(buf, section)?,
-            6 => info.globals = parse_global_section(buf, section)?,
-            7 => info.exports = parse_export_section(buf, section)?,
-            8 => {
-                let mut reader = Reader::new(&buf[section.payload_start..section.end]);
-                info.start_func_index = Some(reader.read_var_u32()?);
+    let imports = module
+        .imports
+        .iter()
+        .map(|import| {
+            let mut desc = Vec::new();
+            encode::import_desc(&mut desc, &import.desc);
+            WasmImport {
+                module: import.module.clone(),
+                field: import.name.clone(),
+                kind: kind_byte(import_kind(&import.desc)),
+                descriptor: desc[1..].to_vec(),
             }
-            9 => info.active_element_func_indices = parse_element_section(buf, section)?,
-            10 => info.code_bodies = parse_code_bodies(buf, section)?,
-            _ => {}
-        }
+        })
+        .collect();
+    // Functions an active element segment puts in a table.
+    let mut referenced_functions = BTreeSet::new();
+    // Both passive and active segments refer to primary function indices.
+    for instr in module.globals.iter().flat_map(|g| &g.init) {
+        if let Instr::RefFunc(index) = instr { referenced_functions.insert(*index); }
     }
-
-    // Count imports by kind
-    for imp in &info.imports {
-        match imp.kind {
-            0 => info.num_func_imports += 1,
-            1 => info.num_table_imports += 1,
-            2 => info.num_memory_imports += 1,
-            3 => info.num_global_imports += 1,
-            _ => {}
-        }
-    }
-
-    Ok(info)
-}
-
-fn skip_block_type(reader: &mut Reader<'_>) -> Result<(), WasmParseError> {
-    let byte = reader.read_u8()?;
-    match byte {
-        0x40 | 0x7f | 0x7e | 0x7d | 0x7c | 0x7b | 0x70 | 0x6f => Ok(()),
-        _ => {
-            if byte & 0x80 == 0 {
-                Ok(())
-            } else {
-                while reader.read_u8()? & 0x80 != 0 {}
-                Ok(())
+    // At startup a single static initializer can be partitioned between
+    // instances. Keep segment indices and reference declarations intact
+    // if anything in the module can observe them.
+    let startup_table = match module.elems.as_slice() {
+        [Elem { mode: ElemMode::Active { table: 0, offset }, items: ElemItems::Funcs(items) }]
+            if referenced_functions.is_empty() && module.num_imported(ExternKind::Table) == 0
+                && !module.funcs.iter().flat_map(|f| &f.body).any(|i| matches!(i,
+                    Instr::TableInit { .. } | Instr::ElemDrop(_) | Instr::RefFunc(_))) =>
+        {
+            match offset.as_slice() {
+                [Instr::I32Const(k), Instr::End] if module.tables.first().is_some_and(|t|
+                    *k as u32 as u64 + items.len() as u64 <= t.limits.min as u64) => Some(*k as u32),
+                _ => None,
             }
         }
-    }
-}
-
-fn skip_memarg(reader: &mut Reader<'_>) -> Result<(), WasmParseError> {
-    reader.read_var_u32()?;
-    reader.read_var_u32()?;
-    Ok(())
-}
-
-fn skip_vec_types(reader: &mut Reader<'_>) -> Result<(), WasmParseError> {
-    let count = reader.read_var_u32()? as usize;
-    for _ in 0..count {
-        reader.read_u8()?;
-    }
-    Ok(())
-}
-
-fn scan_prefixed_fc_instruction(reader: &mut Reader<'_>) -> Result<(), WasmParseError> {
-    match reader.read_var_u32()? {
-        0..=7 => Ok(()),
-        8 => {
-            reader.read_var_u32()?;
-            reader.read_var_u32()?;
-            Ok(())
-        }
-        9 => {
-            reader.read_var_u32()?;
-            Ok(())
-        }
-        10 => {
-            reader.read_var_u32()?;
-            reader.read_var_u32()?;
-            Ok(())
-        }
-        11 => {
-            reader.read_var_u32()?;
-            Ok(())
-        }
-        12 => {
-            reader.read_var_u32()?;
-            reader.read_var_u32()?;
-            Ok(())
-        }
-        13 => {
-            reader.read_var_u32()?;
-            Ok(())
-        }
-        14 => {
-            reader.read_var_u32()?;
-            reader.read_var_u32()?;
-            Ok(())
-        }
-        15..=17 => {
-            reader.read_var_u32()?;
-            Ok(())
-        }
-        _ => Err(WasmParseError),
-    }
-}
-
-fn scan_prefixed_fd_instruction(reader: &mut Reader<'_>) -> Result<(), WasmParseError> {
-    match reader.read_var_u32()? {
-        0..=11 | 84..=91 | 92..=99 => skip_memarg(reader),
-        12 | 13 => {
-            reader.skip(16)?;
-            Ok(())
-        }
-        21 | 22 | 23 | 24 | 25 | 26 | 27 | 28 | 29 | 30 | 31 | 32 | 33 | 34 => {
-            reader.read_u8()?;
-            Ok(())
-        }
-        35..=83 | 100..=255 => Ok(()),
-        _ => Err(WasmParseError),
-    }
-}
-
-fn scan_prefixed_fe_instruction(reader: &mut Reader<'_>) -> Result<(), WasmParseError> {
-    match reader.read_var_u32()? {
-        0..=2 => skip_memarg(reader),
-        3 => {
-            reader.read_u8()?;
-            Ok(())
-        }
-        16..=30 | 31..=78 => skip_memarg(reader),
-        _ => Err(WasmParseError),
-    }
-}
-
-fn scan_function_body_direct_refs(body: &[u8]) -> Result<BTreeSet<u32>, WasmParseError> {
-    let mut reader = Reader::new(body);
-    let body_size = reader.read_var_u32()? as usize;
-    if body_size != reader.bytes.len() {
-        return Err(WasmParseError);
-    }
-
-    let local_group_count = reader.read_var_u32()? as usize;
-    for _ in 0..local_group_count {
-        reader.read_var_u32()?;
-        reader.read_u8()?;
-    }
-
-    let mut refs = BTreeSet::new();
-    while !reader.bytes.is_empty() {
-        match reader.read_u8()? {
-            0x02 | 0x03 | 0x04 => skip_block_type(&mut reader)?,
-            0x0c | 0x0d | 0x20 | 0x21 | 0x22 | 0x23 | 0x24 | 0x25 | 0x26 => {
-                reader.read_var_u32()?;
-            }
-            0x0e => {
-                let count = reader.read_var_u32()? as usize;
-                for _ in 0..count {
-                    reader.read_var_u32()?;
+        _ => None,
+    };
+    for elem in &module.elems {
+        match &elem.items {
+            ElemItems::Funcs(funcs) => referenced_functions.extend(funcs.iter().copied()),
+            ElemItems::Exprs(_, exprs) => {
+                for instr in exprs.iter().flatten() {
+                    if let Instr::RefFunc(func) = instr {
+                        referenced_functions.insert(*func);
+                    }
                 }
-                reader.read_var_u32()?;
             }
-            0x10 | 0x12 => {
-                refs.insert(reader.read_var_u32()?);
-            }
-            0x11 | 0x13 => {
-                reader.read_var_u32()?;
-                reader.read_var_u32()?;
-            }
-            0x14 => {
-                reader.read_var_u32()?;
-            }
-            0x1c => skip_vec_types(&mut reader)?,
-            0x28..=0x3e => skip_memarg(&mut reader)?,
-            0x3f | 0x40 => {
-                reader.read_var_u32()?;
-            }
-            0x41 => {
-                reader.read_var_i32()?;
-            }
-            0x42 => {
-                reader.read_var_i64()?;
-            }
-            0x43 => {
-                reader.skip(4)?;
-            }
-            0x44 => {
-                reader.skip(8)?;
-            }
-            0xd0 => {
-                reader.read_var_i32()?;
-            }
-            0xd2 => {
-                refs.insert(reader.read_var_u32()?);
-            }
-            0xfc => scan_prefixed_fc_instruction(&mut reader)?,
-            0xfd => scan_prefixed_fd_instruction(&mut reader)?,
-            0xfe => scan_prefixed_fe_instruction(&mut reader)?,
-            _ => {}
         }
     }
-
-    Ok(refs)
+    let direct_refs = module
+        .funcs
+        .iter()
+        .map(|func| {
+            func.body
+                .iter()
+                .filter_map(|instr| match instr {
+                    Instr::Call(f) | Instr::ReturnCall(f) | Instr::RefFunc(f) => Some(*f),
+                    _ => None,
+                })
+                .collect()
+        })
+        .collect();
+    Ok(WasmModuleInfo {
+        imports,
+        num_func_imports: module.num_imported(ExternKind::Func),
+        num_table_imports: module.num_imported(ExternKind::Table),
+        num_memory_imports: module.num_imported(ExternKind::Memory),
+        num_global_imports: module.num_imported(ExternKind::Global),
+        types: module.types,
+        funcs: module.funcs,
+        tables: module
+            .tables
+            .iter()
+            .map(|table| WasmTableDef {
+                reftype: table.elem.to_byte(),
+                limits: limits_of(&table.limits),
+            })
+            .collect(),
+        memories: module
+            .memories
+            .iter()
+            .map(|memory| WasmMemoryDef {
+                limits: limits_of(&memory.limits),
+            })
+            .collect(),
+        globals: module
+            .globals
+            .iter()
+            .map(|global| WasmGlobalDef {
+                valtype: global.ty.ty.to_byte(),
+                mutable: global.ty.mutable as u8,
+            })
+            .collect(),
+        exports: module
+            .exports
+            .iter()
+            .map(|export| WasmExport {
+                name: export.name.clone(),
+                kind: kind_byte(export.kind),
+                index: export.index,
+            })
+            .collect(),
+        code_bodies: layout
+            .funcs
+            .iter()
+            .map(|range| WasmCodeBody {
+                start: range.start,
+                end: range.end,
+            })
+            .collect(),
+        direct_refs,
+        referenced_functions,
+        startup_table,
+        start_func_index: module.start,
+        sections: sections_of(&layout),
+    })
 }
 
 fn exported_function_indices(info: &WasmModuleInfo) -> BTreeSet<u32> {
@@ -1098,39 +534,33 @@ fn exported_function_indices(info: &WasmModuleInfo) -> BTreeSet<u32> {
         .collect()
 }
 
-fn startup_hot_function_indices(
-    buf: &[u8],
-    info: &WasmModuleInfo,
-) -> Result<BTreeSet<usize>, WasmParseError> {
+fn primary_reachable(info: &WasmModuleInfo, split: &[bool], mut queue: Vec<u32>) -> BTreeSet<usize> {
     let mut hot = BTreeSet::new();
-    let mut queue = Vec::new();
 
     if let Some(start_idx) = info.start_func_index {
         queue.push(start_idx);
     }
     queue.extend(exported_function_indices(info));
-    queue.extend(info.active_element_func_indices.iter().copied());
+    queue.extend(info.referenced_functions.iter().copied());
 
     while let Some(abs_index) = queue.pop() {
         if abs_index < info.num_func_imports {
             continue;
         }
         let defined_index = (abs_index - info.num_func_imports) as usize;
-        if defined_index >= info.code_bodies.len() || !hot.insert(defined_index) {
+        if defined_index >= info.code_bodies.len() || !hot.insert(defined_index)
+            || split.get(defined_index) == Some(&true) {
             continue;
         }
 
-        let refs = scan_function_body_direct_refs(
-            &buf[info.code_bodies[defined_index].start..info.code_bodies[defined_index].end],
-        )?;
-        for callee in refs {
+        for callee in info.direct_refs[defined_index].iter().copied() {
             if callee >= info.num_func_imports {
                 queue.push(callee);
             }
         }
     }
 
-    Ok(hot)
+    hot
 }
 
 // Phase 2: Stub generation
@@ -1167,52 +597,68 @@ fn encode_base62(mut num: u32) -> String {
     out.chars().rev().collect()
 }
 
+// Only direct calls from a split body back into the primary need a
+// function export and a matching $p import. Calls between split bodies
+// stay local to the secondary, including recursion.
+fn primary_callees(info: &WasmModuleInfo, split_indices: &[usize]) -> Result<Vec<u32>, WasmParseError> {
+    let mut needed = vec![false; info.funcs.len()];
+    for &i in split_indices {
+        for &callee in &info.direct_refs[i] {
+            if let Some(defined) = callee.checked_sub(info.num_func_imports) {
+                *needed.get_mut(defined as usize).ok_or(WasmParseError)? = true;
+            }
+        }
+    }
+    for &i in split_indices {
+        needed[i] = false;
+    }
+    Ok(needed.into_iter().enumerate().filter_map(|(i, used)| {
+        used.then_some(info.num_func_imports + i as u32)
+    }).collect())
+}
+
 fn build_primary_module(
     buf: &[u8],
     info: &WasmModuleInfo,
     split_indices: &[usize],
     table_base_slot: u32,
-    num_split: u32,
+    callees: &[u32],
 ) -> Result<Vec<u8>, WasmParseError> {
     let mut out = Vec::with_capacity(buf.len());
     out.extend_from_slice(&buf[..8]); // magic + version
 
-    // Build set for quick lookup
-    let split_set: std::collections::HashSet<usize> = split_indices.iter().copied().collect();
+    let num_split = split_indices.len() as u32;
 
-    // Sections must be emitted in order. Walk through original sections and
-    // replace/augment as needed. We may also need to INSERT a table section
-    // if the original module has none.
-    let mut emitted_table_section = false;
-    let has_table_section = info.sections.iter().any(|s| s.type_id == 4);
-
-    for section in &info.sections {
-        match section.type_id {
+    // Both the stub table and its patch export are required, even when
+    // the input's next standard section after functions is code.
+    let mut sections: Vec<_> = info.sections.iter()
+        .map(|s| (s.type_id, &buf[s.start..s.end]))
+        .collect();
+    for required in [4, 7] {
+        if !sections.iter().any(|(id, _)| *id == required) {
+            let at = sections.iter().position(|(id, _)| *id > required).ok_or(WasmParseError)?;
+            sections.insert(at, (required, &[]));
+        }
+    }
+    for (id, bytes) in sections {
+        match id {
             4 => {
                 // Rewrite table section: grow first table by num_split
-                emitted_table_section = true;
                 let mut payload = Vec::new();
-                let total = info.num_table_imports as usize + info.tables.len();
-                payload.extend_from_slice(&encode_var_u32(info.tables.len() as u32));
+                payload.extend_from_slice(&encode_var_u32(info.tables.len().max(1) as u32));
+                if info.tables.is_empty() {
+                    payload.push(0x70); // funcref
+                    payload.extend_from_slice(&encode_limits(&WasmLimits {
+                        has_max: true, min: num_split, max: num_split,
+                    }));
+                }
                 for (i, table) in info.tables.iter().enumerate() {
                     payload.push(table.reftype);
                     if i == 0 {
-                        // First defined table: grow it
-                        let new_min = table.limits.min + num_split;
-                        let new_limits = WasmLimits {
-                            has_max: table.limits.has_max,
-                            min: new_min,
-                            max: if table.limits.has_max {
-                                std::cmp::max(table.limits.max, new_min)
-                            } else {
-                                0
-                            },
-                        };
-                        payload.extend_from_slice(&encode_limits(&new_limits));
+                        payload.extend_from_slice(&encode_limits(&table.limits.grow(num_split)?));
                     } else {
                         payload.extend_from_slice(&encode_limits(&table.limits));
                     }
-                    let _ = total; // suppress unused
                 }
                 out.push(4);
                 out.extend_from_slice(&encode_var_u32(payload.len() as u32));
@@ -1222,7 +668,7 @@ fn build_primary_module(
                 // Rewrite export section: append exports for defined funcs, tables, memories, globals
                 let mut payload = Vec::new();
                 let num_existing = info.exports.len() as u32;
-                let num_new_func = info.func_type_indices.len() as u32;
+                let num_new_func = callees.len() as u32;
                 let num_new_table = info.tables.len() as u32;
                 let num_new_mem = info.memories.len() as u32;
                 let num_new_global = info.globals.len() as u32;
@@ -1242,9 +688,7 @@ fn build_primary_module(
                     payload.extend_from_slice(&encode_var_u32(ex.index));
                 }
 
-                // Export all defined functions as $f<abs_index>
-                for i in 0..info.func_type_indices.len() {
-                    let abs_idx = info.num_func_imports + i as u32;
+                for &abs_idx in callees {
                     let name = format!("$f{}", encode_base62(abs_idx));
                     payload.extend_from_slice(&encode_string(&name));
                     payload.push(0x00); // function
@@ -1292,12 +736,14 @@ fn build_primary_module(
                 let mut payload = Vec::new();
                 payload.extend_from_slice(&encode_var_u32(info.code_bodies.len() as u32));
 
+                // Every selection is sorted in definition order.
+                let mut split_order = 0;
                 for (i, body) in info.code_bodies.iter().enumerate() {
-                    if split_set.contains(&i) {
-                        let split_order = split_indices.iter().position(|&x| x == i).unwrap();
-                        let type_idx = info.func_type_indices[i];
+                    if split_indices.get(split_order) == Some(&i) {
+                        let type_idx = info.funcs[i].ty;
                         let param_count = info.types[type_idx as usize].params.len() as u32;
                         let slot = table_base_slot + split_order as u32;
+                        split_order += 1;
                         let stub = generate_stub_body(type_idx, param_count, slot);
                         payload.extend_from_slice(&encode_var_u32(stub.len() as u32));
                         payload.extend_from_slice(&stub);
@@ -1311,28 +757,7 @@ fn build_primary_module(
                 out.extend_from_slice(&encode_var_u32(payload.len() as u32));
                 out.extend_from_slice(&payload);
             }
-            _ => {
-                // Before emitting sections after table (type_id > 4), insert table
-                // section if original had none and we need one.
-                if !has_table_section && !emitted_table_section && section.type_id > 4 {
-                    emitted_table_section = true;
-                    // Insert a new funcref table
-                    let mut payload = Vec::new();
-                    payload.extend_from_slice(&encode_var_u32(1)); // 1 table
-                    payload.push(0x70); // funcref
-                    let limits = WasmLimits {
-                        has_max: true,
-                        min: num_split,
-                        max: num_split,
-                    };
-                    payload.extend_from_slice(&encode_limits(&limits));
-                    out.push(4);
-                    out.extend_from_slice(&encode_var_u32(payload.len() as u32));
-                    out.extend_from_slice(&payload);
-                }
-                // Copy section verbatim
-                out.extend_from_slice(&buf[section.start..section.end]);
-            }
+            _ => out.extend_from_slice(bytes),
         }
     }
 
@@ -1346,9 +771,21 @@ fn build_secondary_module(
     info: &WasmModuleInfo,
     split_indices: &[usize],
     table_base_slot: u32,
+    callees: &[u32],
+    patch_count: u32,
+    install_on_startup: bool,
 ) -> Result<Vec<u8>, WasmParseError> {
-    let num_defined = info.func_type_indices.len() as u32;
     let num_split = split_indices.len() as u32;
+    let imported_funcs = info.num_func_imports + callees.len() as u32;
+    let mut funcs: Vec<u32> = (0..info.num_func_imports).collect();
+    funcs.resize(funcs.len() + info.funcs.len(), GONE);
+    for (i, &callee) in callees.iter().enumerate() {
+        funcs[callee as usize] = info.num_func_imports + i as u32;
+    }
+    for (i, &defined) in split_indices.iter().enumerate() {
+        funcs[info.num_func_imports as usize + defined] = imported_funcs + i as u32;
+    }
+    let remap = Remap { funcs: Some(funcs), ..Remap::default() };
 
     let mut out = Vec::new();
     // Magic + version
@@ -1359,16 +796,15 @@ fn build_secondary_module(
         out.extend_from_slice(&buf[section.start..section.end]);
     }
 
-    // 2. Import section: all original imports + all primary defined items
+    // 2. Original imports, calls back into the primary, and shared state.
     {
         let mut payload = Vec::new();
 
         // Count total imports
-        let num_func_imports_secondary = info.num_func_imports + num_defined;
         let num_table_imports_secondary = info.num_table_imports + info.tables.len() as u32;
         let num_memory_imports_secondary = info.num_memory_imports + info.memories.len() as u32;
         let num_global_imports_secondary = info.num_global_imports + info.globals.len() as u32;
-        let total_imports = num_func_imports_secondary
+        let total_imports = imported_funcs
             + num_table_imports_secondary
             + num_memory_imports_secondary
             + num_global_imports_secondary;
@@ -1384,14 +820,13 @@ fn build_secondary_module(
             }
         }
 
-        // Primary defined functions (preserve func indices num_func_imports..num_func_imports+num_defined-1)
-        for i in 0..num_defined {
-            let abs_idx = info.num_func_imports + i;
+        for &abs_idx in callees {
+            let i = (abs_idx - info.num_func_imports) as usize;
             let name = format!("$f{}", encode_base62(abs_idx));
             payload.extend_from_slice(&encode_string("$p"));
             payload.extend_from_slice(&encode_string(&name));
             payload.push(0x00); // function
-            payload.extend_from_slice(&encode_var_u32(info.func_type_indices[i as usize]));
+            payload.extend_from_slice(&encode_var_u32(info.funcs[i].ty));
         }
 
         // Original table imports
@@ -1415,15 +850,7 @@ fn build_secondary_module(
             payload.push(table.reftype);
             // Import with the grown limits (primary grew the table)
             let grown_limits = if i == 0 {
-                WasmLimits {
-                    has_max: table.limits.has_max,
-                    min: table.limits.min + num_split,
-                    max: if table.limits.has_max {
-                        std::cmp::max(table.limits.max, table.limits.min + num_split)
-                    } else {
-                        0
-                    },
-                }
+                table.limits.grow(patch_count)?
             } else {
                 table.limits.clone()
             };
@@ -1482,25 +909,38 @@ fn build_secondary_module(
         let mut payload = Vec::new();
         payload.extend_from_slice(&encode_var_u32(num_split));
         for &def_idx in split_indices {
-            payload.extend_from_slice(&encode_var_u32(info.func_type_indices[def_idx]));
+            payload.extend_from_slice(&encode_var_u32(info.funcs[def_idx].ty));
         }
         out.push(3);
         out.extend_from_slice(&encode_var_u32(payload.len() as u32));
         out.extend_from_slice(&payload);
     }
 
-    // 9. Export section: expose split functions by the table slot they should patch.
-    {
+    // At startup the loader awaits instantiation before calling any exports.
+    // An active element segment installs the whole contiguous patch range in
+    // the imported primary table. One slot is cheaper as a single export.
+    // Deferred loads keep the explicit JS handoff, as do synthesized tables
+    // that the original module did not import into the secondary.
+    if install_on_startup && patch_count > 1 && !info.tables.is_empty() {
+        let mut payload = vec![1, 0]; // one active segment in table zero
+        payload.extend(encode_const_i32_expr(table_base_slot));
+        payload.extend(encode_var_u32(patch_count));
+        for i in 0..patch_count {
+            payload.extend(encode_var_u32(imported_funcs + i));
+        }
+        out.push(9);
+        out.extend(encode_var_u32(payload.len() as u32));
+        out.extend(payload);
+    } else {
         let mut payload = Vec::new();
-        payload.extend_from_slice(&encode_var_u32(num_split));
+        payload.extend_from_slice(&encode_var_u32(patch_count));
 
-        let secondary_func_import_count = info.num_func_imports + num_defined;
-        for i in 0..num_split {
+        for i in 0..patch_count {
             let slot = table_base_slot + i;
             let name = format!("$s{}", slot);
             payload.extend_from_slice(&encode_string(&name));
             payload.push(0x00); // function
-            payload.extend_from_slice(&encode_var_u32(secondary_func_import_count + i));
+            payload.extend_from_slice(&encode_var_u32(imported_funcs + i));
         }
 
         out.push(7); // export section
@@ -1508,13 +948,23 @@ fn build_secondary_module(
         out.extend_from_slice(&payload);
     }
 
-    // 10. Code section: K original function bodies verbatim
+    // 10. Rewrite only bodies that can refer to renumbered functions.
     {
         let mut payload = Vec::new();
+        let mut encoded = Vec::new();
         payload.extend_from_slice(&encode_var_u32(num_split));
         for &def_idx in split_indices {
-            let body = &info.code_bodies[def_idx];
-            payload.extend_from_slice(&buf[body.start..body.end]);
+            if info.direct_refs[def_idx].is_empty() {
+                let body = &info.code_bodies[def_idx];
+                payload.extend_from_slice(&buf[body.start..body.end]);
+            } else {
+                let mut func = info.funcs[def_idx].clone();
+                remap.expr(&mut func.body);
+                encoded.clear();
+                encode::func_body(&mut encoded, &func);
+                payload.extend_from_slice(&encode_var_u32(encoded.len() as u32));
+                payload.extend_from_slice(&encoded);
+            }
         }
         out.push(10); // code section
         out.extend_from_slice(&encode_var_u32(payload.len() as u32));
@@ -1545,11 +995,24 @@ fn empty_function_split_result(buf: &[u8], total_functions: usize) -> WasmFuncti
 
 fn selectable_function_indices(info: &WasmModuleInfo) -> Vec<usize> {
     let mut split_indices = Vec::new();
+    // Stubs use table zero. Only a defined funcref table (or a new one)
+    // can reserve the extra slots without changing the host's imports.
+    if info.num_table_imports != 0 || info.tables.first().is_some_and(|table| table.reftype != 0x70) {
+        return split_indices;
+    }
     for i in 0..info.code_bodies.len() {
         if let Some(start_idx) = info.start_func_index {
             if start_idx == info.num_func_imports + i as u32 {
                 continue;
             }
+        }
+        // Segment indices and ref.func declarations belong to the primary.
+        // Keep their users there, preserving function reference identity.
+        if info.funcs[i].body.iter().any(|op| matches!(op,
+            Instr::MemoryInit { .. } | Instr::DataDrop(_) | Instr::TableInit { .. }
+            | Instr::ElemDrop(_) | Instr::RefFunc(_)
+        )) {
+            continue;
         }
         split_indices.push(i);
     }
@@ -1561,20 +1024,20 @@ fn build_function_split_result(
     info: &WasmModuleInfo,
     split_indices: &[usize],
 ) -> Result<WasmFunctionSplitResult, WasmParseError> {
-    let num_defined = info.func_type_indices.len();
+    let num_defined = info.funcs.len();
     if split_indices.is_empty() {
         return Ok(empty_function_split_result(buf, num_defined));
     }
 
-    let num_split = split_indices.len() as u32;
+    let callees = primary_callees(info, split_indices)?;
     let table_base_slot = if let Some(table) = info.tables.first() {
         table.limits.min
     } else {
         0
     };
 
-    let primary_wasm = build_primary_module(buf, info, split_indices, table_base_slot, num_split)?;
-    let secondary_wasm = build_secondary_module(buf, info, split_indices, table_base_slot)?;
+    let primary_wasm = build_primary_module(buf, info, split_indices, table_base_slot, &callees)?;
+    let secondary_wasm = build_secondary_module(buf, info, split_indices, table_base_slot, &callees, split_indices.len() as u32, false)?;
 
     Ok(WasmFunctionSplitResult {
         primary_wasm,
@@ -1584,12 +1047,82 @@ fn build_function_split_result(
     })
 }
 
+/// On the startup path the secondary is installed before the host calls
+/// any exports. Move helpers called only from split bodies with their
+/// callers. They need no forwarding stub, patch slot or cross-module import.
+pub fn wasm_split_functions_for_startup(buf: &[u8], threshold: usize) -> Result<WasmFunctionSplitResult, WasmParseError> {
+    let mut info = parse_wasm_module_info(buf)?;
+    let n = info.funcs.len();
+    // The start function (a threaded build's `__wasm_init_memory`) runs before the secondary
+    // is installed: it and every function it calls stay in the primary. A call through the
+    // table there could reach a slot not filled yet: then nothing moves.
+    let mut start_closure = vec![false; n];
+    let mut queue: Vec<u32> = info.start_func_index.into_iter().collect();
+    while let Some(f) = queue.pop() {
+        let Some(i) = f.checked_sub(info.num_func_imports).map(|i| i as usize).filter(|&i| i < n) else { continue };
+        if std::mem::replace(&mut start_closure[i], true) { continue; }
+        if info.funcs[i].body.iter().any(|op| matches!(op, Instr::CallIndirect { .. } | Instr::ReturnCallIndirect { .. })) {
+            return Ok(empty_function_split_result(buf, n));
+        }
+        queue.extend(info.direct_refs[i].iter().copied());
+    }
+    let mut movable = vec![false; n];
+    let mut split = vec![false; n];
+    for i in selectable_function_indices(&info).into_iter().filter(|&i| !start_closure[i]) {
+        movable[i] = true;
+        split[i] = info.code_bodies[i].end - info.code_bodies[i].start >= threshold;
+    }
+    if !split.contains(&true) { return Ok(empty_function_split_result(buf, n)); }
+    // Nothing calls into this table until the secondary has been installed.
+    // A table-only callback and its private callees need no primary stub.
+    if info.startup_table.is_some() { info.referenced_functions.clear(); }
+    let pinned = (0..n).filter(|&i| !movable[i]).map(|i| info.num_func_imports + i as u32).collect();
+    let primary = primary_reachable(&info, &split, pinned);
+    let mut moved: Vec<_> = primary.iter().copied().filter(|&i| split[i]).collect();
+    if moved.is_empty() && info.startup_table.is_none() { return Ok(empty_function_split_result(buf, n)); }
+    let patches = moved.len();
+    moved.extend((0..n).filter(|i| !primary.contains(i)));
+    let callees = primary_callees(&info, &moved)?;
+    let base = info.tables.first().map_or(0, |t| t.limits.min);
+    let bytes = build_primary_module(buf, &info, &moved[..patches], base, &callees)?;
+    let mut first = Module::decode(&bytes).map_err(|_| WasmParseError)?;
+    let secondary = build_secondary_module(buf, &info, &moved, base, &callees, patches as u32, true)?;
+    let mut second = Module::decode(&secondary).map_err(|_| WasmParseError)?;
+    if let Some(mut slot) = info.startup_table {
+        let Some(Elem { items: ElemItems::Funcs(items), .. }) = first.elems.pop() else { return Err(WasmParseError) };
+        // Imports, exports and every target used in the primary keep their
+        // function identity. Install each run without shifting any slots.
+        let mut private = vec![None; info.num_func_imports as usize + n];
+        let imports = second.num_imported_funcs();
+        for (i, &f) in moved.iter().enumerate().skip(patches) {
+            private[info.num_func_imports as usize + f] = Some(imports + i as u32);
+        }
+        let entries: Vec<_> = items.iter().map(|&f| match private.get(f as usize).copied().flatten() {
+            Some(id) => (true, id),
+            None => (false, f),
+        }).collect();
+        for run in entries.chunk_by(|a, b| a.0 == b.0) {
+            let mode = ElemMode::Active { table: 0, offset: vec![Instr::I32Const(slot as i32), Instr::End] };
+            let items = ElemItems::Funcs(run.iter().map(|&(_, f)| f).collect());
+            let module = if run[0].0 { &mut second } else { &mut first };
+            module.elems.push(Elem { mode, items });
+            slot += run.len() as u32;
+        }
+    }
+    Ok(WasmFunctionSplitResult {
+        primary_wasm: crate::opt::finish_split(first)?,
+        secondary_wasm: crate::opt::finish_split(second)?,
+        split_count: moved.len(),
+        total_functions: n,
+    })
+}
+
 pub fn wasm_split_functions(
     buf: &[u8],
     threshold: usize,
 ) -> Result<WasmFunctionSplitResult, WasmParseError> {
     let info = parse_wasm_module_info(buf)?;
-    let num_defined = info.func_type_indices.len();
+    let num_defined = info.funcs.len();
 
     // Select functions to split based on body size threshold
     let mut split_indices = Vec::new();
@@ -1613,7 +1146,7 @@ pub fn wasm_split_functions_to_target_primary_size(
     target_primary_bytes: usize,
 ) -> Result<WasmFunctionSplitResult, WasmParseError> {
     let info = parse_wasm_module_info(buf)?;
-    let num_defined = info.func_type_indices.len();
+    let num_defined = info.funcs.len();
 
     if buf.len() <= target_primary_bytes {
         return Ok(empty_function_split_result(buf, num_defined));
@@ -1642,7 +1175,7 @@ pub fn wasm_split_functions_to_target_primary_size(
             &info,
             &split_indices,
             table_base_slot,
-            split_indices.len() as u32,
+            &primary_callees(&info, &split_indices)?,
         )?;
         Ok(primary.len())
     };
@@ -1678,13 +1211,13 @@ pub fn wasm_split_functions_to_target_primary_size_cold(
     target_primary_bytes: usize,
 ) -> Result<WasmFunctionSplitResult, WasmParseError> {
     let info = parse_wasm_module_info(buf)?;
-    let num_defined = info.func_type_indices.len();
+    let num_defined = info.funcs.len();
 
     if buf.len() <= target_primary_bytes {
         return Ok(empty_function_split_result(buf, num_defined));
     }
 
-    let startup_hot = startup_hot_function_indices(buf, &info)?;
+    let startup_hot = primary_reachable(&info, &[], Vec::new());
     let mut ranked = selectable_function_indices(&info)
         .into_iter()
         .filter(|index| !startup_hot.contains(index))
@@ -1712,7 +1245,7 @@ pub fn wasm_split_functions_to_target_primary_size_cold(
             &info,
             &split_indices,
             table_base_slot,
-            split_indices.len() as u32,
+            &primary_callees(&info, &split_indices)?,
         )?;
         Ok(primary.len())
     };
@@ -1742,9 +1275,9 @@ pub fn wasm_split_functions_to_target_primary_size_cold(
 
 pub fn wasm_split_functions_cold(buf: &[u8]) -> Result<WasmFunctionSplitResult, WasmParseError> {
     let info = parse_wasm_module_info(buf)?;
-    let num_defined = info.func_type_indices.len();
+    let num_defined = info.funcs.len();
 
-    let startup_hot = startup_hot_function_indices(buf, &info)?;
+    let startup_hot = primary_reachable(&info, &[], Vec::new());
     let mut split_indices = selectable_function_indices(&info)
         .into_iter()
         .filter(|index| !startup_hot.contains(index))
@@ -1760,19 +1293,44 @@ pub fn wasm_split_functions_cold(buf: &[u8]) -> Result<WasmFunctionSplitResult, 
 
 // ---------------------------------------------------------------------------
 
+/// A split segment has a 13-byte MPDS header as well as a placeholder
+/// in the module. Fill shorter gaps only in fresh, non-overlaid memory
+/// and only if no instruction or passive segment depends on data indices.
+fn join_split_data(module: &Module, segments: &mut Vec<WasmDataSegment>) {
+    if module.num_imported(ExternKind::Memory) != 0 || module.names.is_some() { return; }
+    let mut end = 0u64;
+    for segment in segments.iter() {
+        let WasmDataSegmentKind::Active { memory_index: 0, offset } = segment.kind else { return };
+        if u64::from(offset) < end { return; }
+        end = u64::from(offset) + segment.bytes.len() as u64;
+    }
+    if module.funcs.iter().flat_map(|f| &f.body).any(|op| matches!(op, Instr::MemoryInit { .. } | Instr::DataDrop(_))) {
+        return;
+    }
+    segments.dedup_by(|next, prev| {
+        let (WasmDataSegmentKind::Active { offset: a, .. }, WasmDataSegmentKind::Active { offset: b, .. })
+            = (&prev.kind, &next.kind) else { return false };
+        let start = (b - a) as usize;
+        if start - prev.bytes.len() >= 13 { return false; }
+        prev.bytes.resize(start, 0);
+        prev.bytes.extend_from_slice(&next.bytes);
+        true
+    });
+}
+
 pub fn wasm_split_data_segments(buf: &[u8]) -> Result<WasmDataSplitResult, WasmParseError> {
-    let sections = read_wasm_sections(buf)?;
-    let Some(data_section) = sections.iter().find(|section| section.type_id == 11) else {
+    let (module, layout) = decode_module(buf)?;
+    if !layout.sections.iter().any(|section| section.id == 11) {
         return Ok(WasmDataSplitResult {
             primary_wasm: buf.to_vec(),
             split_data: Vec::new(),
             segment_count: 0,
         });
-    };
-
-    let segments = parse_data_segments(buf, data_section)?;
+    }
+    let mut segments = data_segments(&module)?;
+    join_split_data(&module, &mut segments);
     let rewritten_payload = encode_rewritten_data_section(&segments)?;
-    let primary_wasm = rewrite_wasm_section(buf, 11, &rewritten_payload)?;
+    let primary_wasm = rewrite_data_sections(buf, &layout, segments.len() as u32, &rewritten_payload);
     let split_data = encode_split_data(&segments);
 
     Ok(WasmDataSplitResult {
@@ -1986,6 +1544,23 @@ mod tests {
     }
 
     #[test]
+    fn adjacent_split_segments_share_a_header_only_on_fresh_memory() {
+        let input = |offset| wasm_with_sections(&[
+            memory_section(), data_count_section(2),
+            raw_data_section(&[active_data_segment(7, &[2, 3]), active_data_segment(offset, &[5])]),
+        ]);
+        let split = wasm_split_data_segments(&input(11)).unwrap();
+        assert_eq!(split.segment_count, 1);
+        assert_eq!(decode_split_data(&split.split_data)[0].bytes, [2, 3, 0, 0, 5]);
+        let primary = decode(&split.primary_wasm).unwrap();
+        assert_eq!(primary.data_count, Some(1));
+        validate_module(&primary).unwrap();
+        let overlay = wasm_split_data_segments(&input(8)).unwrap();
+        assert_eq!(overlay.segment_count, 2);
+        assert_eq!(decode_split_data(&overlay.split_data)[1].bytes, [5]);
+    }
+
+    #[test]
     fn split_data_segments_preserves_passive_segments_and_data_count() {
         let ty = standard_type_section();
         let mem = memory_section();
@@ -2185,6 +1760,189 @@ mod tests {
     }
 
     #[test]
+    fn startup_split_moves_private_callees_without_patches() {
+        let wasm = wasm_with_sections(&[
+            type_section(&[(0, 0)]),
+            function_section(&[0, 0, 0]),
+            table_section(0, Some(0)),
+            export_section(&[("start", 0, 0), ("shared", 0, 2)]),
+            code_section(&[&[0, 0x10, 1, 0x10, 2, 0x0b], &[0, 0x41, 0, 0x11, 0, 0, 0x0b], &[0, 0x0b]]),
+        ]);
+        let result = wasm_split_functions_for_startup(&wasm, 5).unwrap();
+        let a = decode(&result.primary_wasm).unwrap();
+        let b = decode(&result.secondary_wasm).unwrap();
+        validate_module(&a).unwrap();
+        validate_module(&b).unwrap();
+        assert_eq!(result.split_count, 2);
+        assert_eq!(a.funcs.len(), 2);
+        assert_eq!(a.tables[0].limits.min, 1);
+        assert_eq!(b.exports.len(), 1);
+        assert_eq!(b.funcs.len(), 2);
+        assert_eq!(b.num_imported_funcs(), 1);
+        assert_eq!(b.funcs[0].body, [Instr::Call(2), Instr::Call(0), Instr::End]);
+        assert_eq!(b.table_types(), a.tables);
+    }
+
+    /// A threaded build's start function (`__wasm_init_memory`) runs before the secondary is
+    /// installed: it and its callees stay in the primary, the rest still moves.
+    #[test]
+    fn startup_split_keeps_the_start_function_and_its_callees() {
+        let nops: Vec<u8> = [vec![0], vec![0x01; 8], vec![0x0b]].concat();
+        let wasm = wasm_with_sections(&[
+            type_section(&[(0, 0)]),
+            function_section(&[0, 0, 0]),
+            table_section(0, Some(0)),
+            export_section(&[("main", 0, 2)]),
+            vec![8, 1, 0],
+            code_section(&[&[0, 0x10, 1, 0x0b], &nops, &nops]),
+        ]);
+        let result = wasm_split_functions_for_startup(&wasm, 5).unwrap();
+        assert_eq!(result.split_count, 1);
+        let a = decode(&result.primary_wasm).unwrap();
+        let b = decode(&result.secondary_wasm).unwrap();
+        validate_module(&a).unwrap();
+        validate_module(&b).unwrap();
+        assert!(b.start.is_none());
+        let start = a.funcs[a.start.expect("the start function") as usize - a.num_imported_funcs() as usize].body.clone();
+        let [Instr::Call(callee), Instr::End] = start.as_slice() else { panic!("{start:?}") };
+        assert_eq!(a.funcs[*callee as usize].body[0], Instr::Nop, "the callee's own body");
+        // a start function that calls through the table: nothing moves
+        let wasm = wasm_with_sections(&[
+            type_section(&[(0, 0)]),
+            function_section(&[0, 0]),
+            table_section(1, Some(1)),
+            export_section(&[("main", 0, 1)]),
+            vec![8, 1, 0],
+            code_section(&[&[0, 0x41, 0, 0x11, 0, 0, 0x0b], &nops]),
+        ]);
+        let result = wasm_split_functions_for_startup(&wasm, 5).unwrap();
+        assert_eq!(result.split_count, 0);
+        assert_eq!(result.primary_wasm, wasm);
+    }
+
+    #[test]
+    fn startup_installs_table_only_callbacks_in_their_original_slots() {
+        let wasm = wasm_with_sections(&[
+            type_section(&[(0, 1)]),
+            function_section(&[0, 0]),
+            table_section(3, Some(3)),
+            export_section(&[("a", 0, 0)]),
+            active_element_section(&[1, 0, 1]),
+            code_section(&[&[0, 0x41, 12, 0x0b], &[0, 0x41, 7, 0x0b]]),
+        ]);
+        let split = wasm_split_functions_for_startup(&wasm, 1).unwrap();
+        let a = decode(&split.primary_wasm).unwrap();
+        let b = decode(&split.secondary_wasm).unwrap();
+        validate_module(&a).unwrap();
+        validate_module(&b).unwrap();
+        assert_eq!(a.tables[0].limits.min, 4);
+        assert_eq!(a.funcs.len(), 1);
+        assert_eq!(a.elems.len(), 1);
+        assert_eq!(a.elems[0].items, ElemItems::Funcs(vec![0]));
+        assert_eq!(a.elems[0].mode, ElemMode::Active { table: 0, offset: vec![Instr::I32Const(1), Instr::End] });
+        assert_eq!(b.elems.len(), 2);
+        for (elem, slot) in b.elems.iter().zip([0, 2]) {
+            assert_eq!(elem.mode, ElemMode::Active { table: 0, offset: vec![Instr::I32Const(slot), Instr::End] });
+            let ElemItems::Funcs(ids) = &elem.items else { panic!("expected function indices") };
+            assert_eq!(b.funcs[ids[0] as usize].body, [Instr::I32Const(7), Instr::End]);
+        }
+    }
+
+    #[test]
+    fn startup_installs_patch_range_after_original_table_slots() {
+        let wasm = wasm_with_sections(&[
+            type_section(&[(0, 1)]),
+            function_section(&[0, 0]),
+            table_section(127, Some(127)),
+            export_section(&[("a", 0, 0), ("b", 0, 1)]),
+            code_section(&[&[0, 0x41, 12, 0x0b], &[0, 0x41, 7, 0x0b]]),
+        ]);
+        let split = wasm_split_functions_for_startup(&wasm, 1).unwrap();
+        let primary = decode(&split.primary_wasm).unwrap();
+        let secondary = decode(&split.secondary_wasm).unwrap();
+        validate_module(&primary).unwrap();
+        validate_module(&secondary).unwrap();
+        assert_eq!(primary.tables[0].limits.min, 129);
+        assert_eq!(secondary.table_types(), primary.tables);
+        assert!(secondary.exports.is_empty());
+        let [elem] = secondary.elems.as_slice() else { panic!("expected a patch range") };
+        assert_eq!(elem.mode, ElemMode::Active { table: 0, offset: vec![Instr::I32Const(127), Instr::End] });
+        let ElemItems::Funcs(slots) = &elem.items else { panic!("expected function indices") };
+        assert_eq!(slots.len(), 2);
+        for (&slot, value) in slots.iter().zip([12, 7]) {
+            assert_eq!(secondary.funcs[slot as usize].body, [Instr::I32Const(value), Instr::End]);
+        }
+    }
+
+    #[test]
+    fn split_links_only_direct_primary_callees_and_renumbers_local_calls() {
+        let empty = &[0, 0x0b];
+        let first = &[0, 0x10, 0, 0x10, 2, 0x10, 4, 0x0b];
+        let second = &[0, 0x10, 3, 0x10, 4, 0x0b];
+        let wasm = wasm_with_sections(&[
+            type_section(&[(0, 0)]),
+            // A host function followed by two primary and two split definitions.
+            vec![2, 12, 1, 3, b'e', b'n', b'v', 4, b'j', b's', b'_', b'a', 0, 0],
+            function_section(&[0, 0, 0, 0]),
+            table_section(3, Some(3)),
+            export_section(&[("f", 0, 3)]),
+            code_section(&[empty, empty, first, second]),
+        ]);
+        let split = wasm_split_functions(&wasm, 5).unwrap();
+        assert_eq!(split.split_count, 2);
+        let primary = decode(&split.primary_wasm).unwrap();
+        let secondary = decode(&split.secondary_wasm).unwrap();
+        validate_module(&primary).unwrap();
+        validate_module(&secondary).unwrap();
+        let links: Vec<_> = primary.exports.iter()
+            .filter(|ex| ex.name.starts_with("$f"))
+            .map(|ex| (ex.name.as_str(), ex.index))
+            .collect();
+        assert_eq!(links, [("$f2", 2)]);
+        assert_eq!(secondary.num_imported_funcs(), 2);
+        assert_eq!(secondary.imports[1].name, "$f2");
+        assert_eq!(secondary.funcs[0].body, [Instr::Call(0), Instr::Call(1), Instr::Call(3), Instr::End]);
+        assert_eq!(secondary.funcs[1].body, [Instr::Call(2), Instr::Call(3), Instr::End]);
+        assert_eq!(primary.tables[0].limits.min, 5);
+        assert_eq!(secondary.table_types(), primary.tables);
+    }
+
+    #[test]
+    fn segment_users_stay_with_their_passive_data() {
+        let wasm = wasm_with_sections(&[
+            type_section(&[(0, 0)]),
+            function_section(&[0, 0]),
+            table_section(0, None),
+            memory_section(),
+            export_section(&[("f", 0, 0)]),
+            data_count_section(1),
+            code_section(&[&[0, 0xfc, 9, 0, 0x0b], &[0, 0x0b]]),
+            raw_data_section(&[passive_data_segment(b"abc")]),
+        ]);
+        let split = wasm_split_functions(&wasm, 0).unwrap();
+        assert_eq!(split.split_count, 1);
+        let primary = decode(&split.primary_wasm).unwrap();
+        assert_eq!(primary.funcs[0].body, [Instr::DataDrop(0), Instr::End]);
+        validate_module(&primary).unwrap();
+        crate::wasm_validate(&split.secondary_wasm).unwrap();
+    }
+
+    #[test]
+    fn split_creates_patch_table_and_exports_before_code() {
+        let wasm = wasm_with_sections(&[
+            type_section(&[(0, 0)]),
+            function_section(&[0]),
+            code_section(&[&[0, 0x0b]]),
+        ]);
+        let split = wasm_split_functions(&wasm, 0).unwrap();
+        let primary = decode(&split.primary_wasm).unwrap();
+        validate_module(&primary).unwrap();
+        assert_eq!(primary.tables[0].limits.min, 1);
+        assert!(primary.exports.iter().any(|e| e.name == "$s" && e.kind == ExternKind::Table));
+        crate::wasm_validate(&split.secondary_wasm).unwrap();
+    }
+
+    #[test]
     fn split_functions_auto_target_primary_size() {
         let small_body = &[0x00, 0x0b];
         let mut large_body = vec![0x00];
@@ -2230,12 +1988,7 @@ mod tests {
         ]);
 
         let result = wasm_split_functions(&wasm, 10).unwrap();
-        let sections = read_wasm_sections(&result.primary_wasm).unwrap();
-        let export_section = sections
-            .iter()
-            .find(|section| section.type_id == 7)
-            .unwrap();
-        let exports = parse_export_section(&result.primary_wasm, export_section).unwrap();
+        let exports = parse_wasm_module_info(&result.primary_wasm).unwrap().exports;
         assert!(exports
             .iter()
             .any(|export| export.name == "$s" && export.kind == 0x01));
@@ -2264,11 +2017,7 @@ mod tests {
         let sections = read_wasm_sections(&result.secondary_wasm).unwrap();
         assert!(!sections.iter().any(|section| section.type_id == 9));
 
-        let export_section = sections
-            .iter()
-            .find(|section| section.type_id == 7)
-            .unwrap();
-        let exports = parse_export_section(&result.secondary_wasm, export_section).unwrap();
+        let exports = parse_wasm_module_info(&result.secondary_wasm).unwrap().exports;
         assert!(exports
             .iter()
             .any(|export| export.name == "$s0" && export.kind == 0x00));
@@ -2419,7 +2168,7 @@ mod tests {
         assert_eq!(info.types[0].results.len(), 0);
         assert_eq!(info.types[1].params.len(), 1);
         assert_eq!(info.types[1].results.len(), 1);
-        assert_eq!(info.func_type_indices.len(), 2);
+        assert_eq!(info.funcs.len(), 2);
         assert_eq!(info.tables.len(), 1);
         assert_eq!(info.exports.len(), 1);
         assert_eq!(info.exports[0].name, "f");

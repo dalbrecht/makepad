@@ -81,7 +81,7 @@ use makepad_zune_core::options::DecoderOptions;
 use crate::components::UpSampler;
 
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-#[cfg(feature = "x86")]
+#[cfg(all(feature = "x86", not(makepad_os)))]
 mod avx2;
 #[cfg(target_arch = "aarch64")]
 #[cfg(feature = "neon")]
@@ -94,7 +94,7 @@ mod scalar;
 #[allow(unused_variables)]
 pub fn choose_horizontal_samp_function(options: &DecoderOptions) -> UpSampler {
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-    #[cfg(feature = "x86")]
+    #[cfg(all(feature = "x86", not(makepad_os)))]
     if options.use_avx2() {
         return |a: &[i16], b: &[i16], c: &[i16], d: &mut [i16], e: &mut [i16]| {
             // SAFETY: `options.use_avx2()` only returns true if avx2 is supported.
@@ -117,7 +117,7 @@ pub fn choose_horizontal_samp_function(options: &DecoderOptions) -> UpSampler {
 #[allow(unused_variables)]
 pub fn choose_hv_samp_function(options: &DecoderOptions) -> UpSampler {
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-    #[cfg(feature = "x86")]
+    #[cfg(all(feature = "x86", not(makepad_os)))]
     if options.use_avx2() {
         return |a: &[i16], b: &[i16], c: &[i16], d: &mut [i16], e: &mut [i16]| {
             // SAFETY: `options.use_avx2()` only returns true if avx2 is supported.
@@ -140,7 +140,7 @@ pub fn choose_hv_samp_function(options: &DecoderOptions) -> UpSampler {
 #[allow(unused_variables)]
 pub fn choose_v_samp_function(options: &DecoderOptions) -> UpSampler {
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-    #[cfg(feature = "x86")]
+    #[cfg(all(feature = "x86", not(makepad_os)))]
     if options.use_avx2() {
         return |a: &[i16], b: &[i16], c: &[i16], d: &mut [i16], e: &mut [i16]| {
             // SAFETY: `options.use_avx2()` only returns true if avx2 is supported.
@@ -200,39 +200,33 @@ mod tests {
     }
 
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-    #[cfg(feature = "x86")]
+    #[cfg(all(feature = "x86", not(makepad_os)))]
     #[cfg(target_feature = "avx2")]
     mod avx2_impl {
         use super::*;
 
         #[test]
         fn avx2_vertical() {
-            _test_vertical(
-                |a: &[i16], b: &[i16], c: &[i16], d: &mut [i16], e: &mut [i16]| {
-                    // SAFETY: Test guarded behind `target_feature`
-                    unsafe { avx2::upsample_vertical_avx2(a, b, c, d, e) }
-                },
-            )
+            _test_vertical(|a: &[i16], b: &[i16], c: &[i16], d: &mut [i16], e: &mut [i16]| {
+                // SAFETY: Test guarded behind `target_feature`
+                unsafe { avx2::upsample_vertical_avx2(a, b, c, d, e) }
+            })
         }
 
         #[test]
         fn avx2_horizontal() {
-            _test_horizontal(
-                |a: &[i16], b: &[i16], c: &[i16], d: &mut [i16], e: &mut [i16]| {
-                    // SAFETY: Test guarded behind `target_feature`
-                    unsafe { avx2::upsample_horizontal_avx2(a, b, c, d, e) }
-                },
-            )
+            _test_horizontal(|a: &[i16], b: &[i16], c: &[i16], d: &mut [i16], e: &mut [i16]| {
+                // SAFETY: Test guarded behind `target_feature`
+                unsafe { avx2::upsample_horizontal_avx2(a, b, c, d, e) }
+            })
         }
 
         #[test]
         fn avx2_hv() {
-            _test_hv(
-                |a: &[i16], b: &[i16], c: &[i16], d: &mut [i16], e: &mut [i16]| {
-                    // SAFETY: Test guarded behind `target_feature`
-                    unsafe { avx2::upsample_hv_avx2(a, b, c, d, e) }
-                },
-            )
+            _test_hv(|a: &[i16], b: &[i16], c: &[i16], d: &mut [i16], e: &mut [i16]| {
+                // SAFETY: Test guarded behind `target_feature`
+                unsafe { avx2::upsample_hv_avx2(a, b, c, d, e) }
+            })
         }
     }
 
@@ -244,32 +238,26 @@ mod tests {
 
         #[test]
         fn neon_vertical() {
-            _test_vertical(
-                |a: &[i16], b: &[i16], c: &[i16], d: &mut [i16], e: &mut [i16]| {
-                    // SAFETY: Test guarded behind `target_feature`
-                    unsafe { neon::upsample_vertical_neon(a, b, c, d, e) }
-                },
-            )
+            _test_vertical(|a: &[i16], b: &[i16], c: &[i16], d: &mut [i16], e: &mut [i16]| {
+                // SAFETY: Test guarded behind `target_feature`
+                unsafe { neon::upsample_vertical_neon(a, b, c, d, e) }
+            })
         }
 
         #[test]
         fn neon_horizontal() {
-            _test_horizontal(
-                |a: &[i16], b: &[i16], c: &[i16], d: &mut [i16], e: &mut [i16]| {
-                    // SAFETY: Test guarded behind `target_feature`
-                    unsafe { neon::upsample_horizontal_neon(a, b, c, d, e) }
-                },
-            )
+            _test_horizontal(|a: &[i16], b: &[i16], c: &[i16], d: &mut [i16], e: &mut [i16]| {
+                // SAFETY: Test guarded behind `target_feature`
+                unsafe { neon::upsample_horizontal_neon(a, b, c, d, e) }
+            })
         }
 
         #[test]
         fn neon_hv() {
-            _test_hv(
-                |a: &[i16], b: &[i16], c: &[i16], d: &mut [i16], e: &mut [i16]| {
-                    // SAFETY: Test guarded behind `target_feature`
-                    unsafe { neon::upsample_hv_neon(a, b, c, d, e) }
-                },
-            )
+            _test_hv(|a: &[i16], b: &[i16], c: &[i16], d: &mut [i16], e: &mut [i16]| {
+                // SAFETY: Test guarded behind `target_feature`
+                unsafe { neon::upsample_hv_neon(a, b, c, d, e) }
+            })
         }
     }
 
